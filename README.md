@@ -147,7 +147,8 @@ jupyter notebook ghani/notebooks/
 | `v1` | Pitri | `submission_final-1.csv` *(kode Task-2 belum di-push)* | `0.13798` | Percobaan pertama Pitri di Task-2 |
 | `v3` | Ghani | Cloud-Adaptive Multi-Backbone Event-Graph + 5-Fold 3-Family Ensemble | `0.37895` | De-augmentasi + Louvain + MLP/LR/kNN |
 | `v4` | Ghani | 4-DOF Rigid Spatial Alignment + Aligned Gray-CLAHE DiD + 4-Family Ensemble | `0.37878` | Stagnan vs `v3`; audit sampel acak mengungkap *Gray-CLAHE* membuang sinyal warna bencana |
-| **`v8`** | **Ghani** | **De-Striped + Cloud-Masked 4-Backbone (`SatlasPretrain` + `DINOv2-B/S` + `ConvNeXt-B`) + Audit 184px + 6-Class Pure-Core SSL 5-Family** | **`0.49893`** | **Skor terbaik tim (+0.11998 dari `v3`) — bebas bocor scanline 33%, Palu → Tsunami, US Suburb → Hurricane** |
+| `v8` | Ghani | De-Striped + Cloud-Masked 4-Backbone (`SatlasPretrain` + `DINOv2-B/S` + `ConvNeXt-B`) + Audit 184px + 6-Class Pure-Core SSL 5-Family | **`0.49893`** | Skor terbaik tim (+0.11998 dari `v3`) — bebas bocor scanline 33%, Palu → Tsunami, US Suburb → Hurricane |
+| **`v9`** | **Ghani** | **Dual-Modality (`Optical+Optical` + *Unsupervised* `BRIGHT Optical→SAR` Regime-Centered) + 75 Fine Micro-Clusters + 6-Family Class-Balanced Ensemble** | *(siap submit)* | **Perbaikan tukar-guling `Fire ↔ Volcano` (~490 tile), isolasi `BRIGHT SAR` (La Palma/Marshall/Turkey/Bata), `EQ=20.1%` (`all-EQ≈0.056`), lolos *zero-retraining* `3180/3180`** |
 
 ---
 
