@@ -1536,27 +1536,58 @@ np.random.seed(SEED)
 torch.manual_seed(SEED)
 torch.set_num_threads(min(12, os.cpu_count() or 12))
 
+_START_DIR = Path.cwd()
 for cand in [Path.cwd(), *Path.cwd().parents]:
     if (cand / "Task-2" / "sample_submission.csv").exists():
         os.chdir(cand)
         break
 
 ROOT = Path.cwd()
-DATA_DIR = Path(os.environ.get("TASK2_DATA_DIR", str(ROOT / "Task-2")))
+
+def _pick_existing_dir(env_key: str, candidates: list[Path], check_file: str) -> Path:
+    if os.environ.get(env_key):
+        return Path(os.environ[env_key])
+    for c in candidates:
+        if (c / check_file).exists():
+            return c
+    return candidates[0]
+
+DATA_DIR = _pick_existing_dir(
+    "TASK2_DATA_DIR",
+    [
+        ROOT / "Task-2",
+        _START_DIR / "Task-2",
+        _START_DIR,
+        Path("/kaggle/input/task-2-datavidia-11-0"),
+        Path("/kaggle/input/task-2-datavidia-11-0/Task-2"),
+    ],
+    "sample_submission.csv",
+)
 FEN_DIR = DATA_DIR / "Fenomena"
 SAMPLE_SUB = DATA_DIR / "sample_submission.csv"
 
-# Folder berisi file model tersimpan (.pt & .joblib) hasil Notebook 1
-MODEL_DIR = Path(os.environ.get("TASK2_MODEL_DIR", str(ROOT / "ghani/task2/models/v8")))
+# Folder berisi file model tersimpan (.pt & .joblib) — auto-detect ./models, ./models/v8, folder saat ini, atau repo
+MODEL_DIR = _pick_existing_dir(
+    "TASK2_MODEL_DIR",
+    [
+        _START_DIR / "models",
+        _START_DIR / "models" / "v8",
+        _START_DIR,
+        ROOT / "ghani/task2/models/v8",
+    ],
+    "feature_state_v8.joblib",
+)
 
 # Folder cache fitur opsional: bila kosong/tidak ada di mesin panitia, fitur diekstrak otomatis dari citra mentah!
-CACHE_V3_DIR = Path(os.environ.get("TASK2_CACHE_V3_DIR", str(ROOT / "ghani/task2/cache/v3")))
-CACHE_V4_DIR = Path(os.environ.get("TASK2_CACHE_V4_DIR", str(ROOT / "ghani/task2/cache/v4")))
+_TMP_CACHE = _START_DIR / "v8_feature_cache"
+CACHE_V3_DIR = Path(os.environ.get("TASK2_CACHE_V3_DIR", str(ROOT / "ghani/task2/cache/v3" if (ROOT / "ghani/task2/cache/v3").exists() else _TMP_CACHE)))
+CACHE_V4_DIR = Path(os.environ.get("TASK2_CACHE_V4_DIR", str(ROOT / "ghani/task2/cache/v4" if (ROOT / "ghani/task2/cache/v4").exists() else _TMP_CACHE)))
 CACHE_V7_WEIGHTS = Path(os.environ.get("TASK2_SATLAS_PTH", str(ROOT / "ghani/task2/cache/v7/weights/Aerial_SwinB_SI.pth")))
-CACHE_V8_DIR = Path(os.environ.get("TASK2_CACHE_V8_DIR", str(ROOT / "ghani/task2/cache/v8")))
+CACHE_V8_DIR = Path(os.environ.get("TASK2_CACHE_V8_DIR", str(ROOT / "ghani/task2/cache/v8" if (ROOT / "ghani/task2/cache/v8").exists() else _TMP_CACHE)))
 
 # Lokasi output file submission hasil inferensi tanpa train ulang
-OUTPUT_SUB_PATH = Path(os.environ.get("TASK2_OUTPUT_SUB_PATH", str(ROOT / "ghani/task2/notebooks/v8/submission_v8_ghani_reproduced.csv")))
+_DEFAULT_SUB = (ROOT / "ghani/task2/notebooks/v8/submission_v8_ghani_reproduced.csv") if (ROOT / "ghani/task2/notebooks/v8").exists() else (_START_DIR / "submission_v8_ghani.csv")
+OUTPUT_SUB_PATH = Path(os.environ.get("TASK2_OUTPUT_SUB_PATH", str(_DEFAULT_SUB)))
 REF_SUB_PATH = ROOT / "ghani/submissions/task2/submission_v8_ghani.csv"
 
 # Set True untuk memaksa ekstraksi ulang seluruh fitur dari citra mentah pre.jpg/post.jpg
