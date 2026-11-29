@@ -104,10 +104,10 @@ def build_html() -> str:
     color: #1e3a5f;
   }}
 
-  /* Cover Page */
+  /* Cover Page — solid crisp navy (no CSS gradient banding in PDF viewers) */
   .cover-sheet {{
     padding: 0;
-    background: linear-gradient(165deg, #0f172a 0%, #1e3a5f 56%, #0d9488 100%);
+    background: #13294b;
     color: #ffffff;
     display: flex;
     flex-direction: column;
@@ -251,7 +251,7 @@ def build_html() -> str:
 
   /* Typography for body pages */
   .part-banner {{
-    background: linear-gradient(90deg, #1e3a5f 0%, #0f4c81 100%);
+    background: #1e3a5f;
     color: #ffffff;
     padding: 6px 11px;
     border-radius: 5px;
@@ -271,7 +271,7 @@ def build_html() -> str:
     font-weight: 600;
   }}
   .part-banner.teal {{
-    background: linear-gradient(90deg, #0f4c5c 0%, #0d9488 100%);
+    background: #0f6266;
   }}
 
   h2 {{
@@ -341,7 +341,7 @@ def build_html() -> str:
     color: #0f172a;
   }}
 
-  /* Tables */
+  /* Tables — clean modern academic booktabs style (horizontal hairlines only, no heavy grid boxes) */
   table {{
     width: 100%;
     table-layout: fixed;
@@ -349,19 +349,21 @@ def build_html() -> str:
     margin: 4.5px 0 6px 0;
     font-size: 7.65pt;
     line-height: 1.28;
+    border-bottom: 1.2px solid #1e3a5f;
   }}
   th {{
     background: #1e3a5f;
     color: #ffffff;
     font-weight: 700;
     text-align: left;
-    padding: 3.6px 5px;
-    border: 0.6px solid #1e3a5f;
+    padding: 4px 5.5px;
+    border: none;
     overflow-wrap: break-word;
   }}
   td {{
-    padding: 3.0px 5px;
-    border: 0.6px solid #cbd5e1;
+    padding: 3.2px 5.5px;
+    border: none;
+    border-bottom: 0.5px solid #e2e8f0;
     vertical-align: top;
     overflow-wrap: anywhere;
     word-break: break-word;

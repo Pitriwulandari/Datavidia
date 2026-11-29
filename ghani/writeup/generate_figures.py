@@ -25,6 +25,7 @@ plt.rcParams.update({
     "grid.color": "#e2e8f0",
     "grid.linestyle": "--",
     "grid.linewidth": 0.6,
+    "axes.axisbelow": True,
 })
 
 NAVY = "#1e3a5f"
