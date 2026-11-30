@@ -110,7 +110,14 @@ def main() -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
 
     data_dir = splits_mod.find_data_dir() if args.data_dir is None else Path(args.data_dir)
-    split = splits_mod.load_split(data_dir=data_dir)
+    if ddp:
+        if is_main:
+            split = splits_mod.load_split(data_dir=data_dir)
+        dist.barrier()
+        if not is_main:
+            split = splits_mod.load_split(data_dir=data_dir)
+    else:
+        split = splits_mod.load_split(data_dir=data_dir)
     train_df = __import__("pandas").read_csv(data_dir / "train.csv", keep_default_na=False)
 
     smoke_n = 200 if args.smoke_test else None
@@ -180,7 +187,9 @@ def main() -> None:
 
     t0 = time.time()
     quick_score = None
+    last_epoch = start_epoch - 1
     for epoch in range(start_epoch, epochs):
+        last_epoch = epoch
         if sampler is not None:
             sampler.set_epoch(epoch)
         ds.set_epoch(epoch)
@@ -272,7 +281,7 @@ def main() -> None:
             break
 
     # if the final epoch never ran quick_eval, run it once on rank 0
-    if is_main and quick_score is None and args.eval_every_epochs > 0:
+    if is_main and last_epoch >= start_epoch and quick_score is None and args.eval_every_epochs > 0:
         eval_n = min(args.eval_n_machines, 20) if args.smoke_test else args.eval_n_machines
         quick_score = quick_eval(raw_model, split, train_df, eval_n, device)
         if quick_score is not None and quick_score > best_score:
@@ -280,7 +289,7 @@ def main() -> None:
             state = {
                 "model_state_dict": raw_model.state_dict(),
                 "config": vars(cfg) if hasattr(cfg, "__dict__") else cfg.__dict__,
-                "epoch": epochs - 1,
+                "epoch": last_epoch,
                 "global_step": global_step,
                 "best_score": best_score,
                 "seed": SEED,

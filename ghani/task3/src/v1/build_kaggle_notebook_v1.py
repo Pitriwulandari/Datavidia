@@ -107,7 +107,7 @@ cmd += [
     "--num-workers", "4",
 ]
 # optional resume from a previous Kaggle session checkpoint
-resumes = sorted(glob.glob("/kaggle/input/*/*last_v1.pt"))
+resumes = sorted(glob.glob("/kaggle/input/**/*last_v1.pt", recursive=True))
 if resumes:
     cmd += ["--resume", resumes[0]]
     print("resuming from", resumes[0])
