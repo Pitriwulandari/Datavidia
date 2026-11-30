@@ -4,6 +4,9 @@ Task-1-Datavidia-11.0/
 task-1-datavidia-11-0*
 Task-2-Datavidia-11.0/
 task-2-datavidia-11-0*
+Task-3/
+Task-3-Datavidia-11.0/
+task-3-datavidia-11-0*
 Fenomena/
 data/
 *.csv
@@ -101,6 +104,8 @@ ghani/task1/models/
 ghani/task1/pengumpulan_panitia/models_v8/
 ghani/task2/cache/
 ghani/task2/models/
+ghani/task3/cache/
+ghani/task3/models/
 
 # Catatan pribadi & aturan model Antigravity lokal (tidak di-push ke repo tim)
 GEMINI.md
