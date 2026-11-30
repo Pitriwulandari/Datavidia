@@ -110,3 +110,6 @@ ghani/task3/models/
 # Catatan pribadi & aturan model Antigravity lokal (tidak di-push ke repo tim)
 GEMINI.md
 ghani/CATATAN-MODEL-AGENT.md
+
+# Komunikasi & handoff Planner <-> Devin (tidak di-push ke GitHub)
+devin/
