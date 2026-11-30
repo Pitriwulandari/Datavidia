@@ -38,10 +38,11 @@ def find_data_dir() -> Path:
         cand = base / "Task-3-Datavidia-11.0"
         if (cand / "train.csv").exists() and (cand / "test.csv").exists():
             return cand
-    # Kaggle fallback: /kaggle/input/<comp>/{train,test}.csv
-    for inp in Path("/kaggle/input").glob("*") if Path("/kaggle/input").exists() else []:
-        if (inp / "train.csv").exists() and (inp / "test.csv").exists():
-            return inp
+    # Kaggle fallback: recursive search (/kaggle/input/<comp>/ or /kaggle/input/competitions/<comp>/)
+    if Path("/kaggle/input").exists():
+        for tr_csv in sorted(Path("/kaggle/input").rglob("train.csv")):
+            if (tr_csv.parent / "test.csv").exists():
+                return tr_csv.parent
     raise FileNotFoundError("Could not locate Task-3-Datavidia-11.0 data directory")
 
 

@@ -39,11 +39,12 @@ if torch.cuda.is_available():
     for i in range(torch.cuda.device_count()):
         print(f"  cuda:{i}", torch.cuda.get_device_name(i))
 
-# Auto-detect competition data (Kaggle input or local fallback)
+# Auto-detect competition data (Kaggle input — incl. /kaggle/input/competitions/<comp>/ — or local fallback)
 DATA_DIR = None
-for cand in glob.glob("/kaggle/input/*/"):
-    if os.path.exists(os.path.join(cand, "train.csv")) and os.path.exists(os.path.join(cand, "test.csv")):
-        DATA_DIR = cand.rstrip("/")
+for tr_csv in sorted(glob.glob("/kaggle/input/**/train.csv", recursive=True)):
+    cand = os.path.dirname(tr_csv)
+    if os.path.exists(os.path.join(cand, "test.csv")):
+        DATA_DIR = cand
         break
 if DATA_DIR is None:
     for base in [os.getcwd(), "/kaggle/working"]:
@@ -51,7 +52,10 @@ if DATA_DIR is None:
         if os.path.exists(os.path.join(cand, "train.csv")):
             DATA_DIR = cand
             break
-assert DATA_DIR, "train.csv/test.csv not found"
+if DATA_DIR is None:
+    if os.path.exists("/kaggle/input"):
+        print("DEBUG /kaggle/input contents:", glob.glob("/kaggle/input/**/*", recursive=True)[:30])
+    raise AssertionError("train.csv/test.csv not found — pastikan dataset kompetisi Task-3 sudah ditambahkan di panel kanan Input (+ Add Input -> Competitions -> Task-3 Datavidia 11.0)!")
 os.environ["TASK3_DATA_DIR"] = DATA_DIR
 print("DATA_DIR =", DATA_DIR)
 
