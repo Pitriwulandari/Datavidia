@@ -13,7 +13,7 @@ import torch
 
 HERE = Path(__file__).resolve()
 SRC = HERE.parent
-TASK3 = HERE.parents[1]  # ghani/task3
+TASK3 = HERE.parents[2]  # ghani/task3
 for p in (str(SRC), str(SRC.parent)):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -48,11 +48,14 @@ def test1_tokenizer():
     for inp, outp in zip(sample["input"], sample["output"]):
         encode_pair(inp, outp)
         encode_query_prefix(inp)
-    # round-trip on a full episode
+    # encode/decode round-trips
+    for s in ["ora teklore", "nobelatde ora ora", "a b c"]:
+        check(f"roundtrip {s!r}", decode_ids(encode_text(s)) == s)
     pairs = [(r["input"], r["output"]) for _, r in tr.head(8).iterrows()]
     ep = encode_episode(pairs, query_inp="ora teklore")
-    txt = decode_ids(ep)
-    check("episode decodes to concatenated text", "ora" in txt and len(ep) > 50)
+    txt = decode_ids(ep, stop_at_end=False)
+    expect = "".join(i + o for i, o in pairs) + "ora teklore"
+    check("episode decodes to concatenated text", txt == expect)
     # encode_pair / query_prefix shapes
     p = encode_pair("ab cd", "ef gh")
     check("encode_pair layout", p[0] == IN_ID and p[-1] == END_ID and OUT_ID in p)

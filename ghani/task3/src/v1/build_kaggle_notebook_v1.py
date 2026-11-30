@@ -10,7 +10,7 @@ from pathlib import Path
 
 _HERE = Path(__file__).resolve()
 SRC_DIR = _HERE.parent.parent  # ghani/task3/src
-OUT_IPYNB = _HERE.parents[1] / "notebooks" / "v1" / "kaggle_train_infer_v1.ipynb"
+OUT_IPYNB = _HERE.parents[2] / "notebooks" / "v1" / "kaggle_train_infer_v1.ipynb"
 
 SOURCE_FILES = [
     "common/__init__.py",

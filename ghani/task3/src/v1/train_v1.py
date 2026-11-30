@@ -58,12 +58,15 @@ def _default_out_dir() -> Path:
 
 def build_train_machines(train_df, split: dict, smoke_n: int | None = None):
     """Return list of (task_id, pairs) for all train_full machines."""
-    machines = []
-    for tid in split["train_full"]:
-        pairs = splits_mod.train_pairs_for_machine(train_df, split, tid)
-        machines.append(pairs)
+    tids = list(split["train_full"].keys())
     if smoke_n is not None:
-        machines = machines[:smoke_n]
+        tids = tids[:smoke_n]
+    gb = train_df.groupby("task_id", sort=False)
+    machines = []
+    for tid in tids:
+        g = gb.get_group(tid)
+        idxs = split["train_full"][tid]
+        machines.append([(g.iloc[i]["input"], g.iloc[i]["output"]) for i in idxs])
     return machines
 
 

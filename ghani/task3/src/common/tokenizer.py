@@ -17,9 +17,8 @@ SPACE_ID = 5
 
 CONTROL_IDS = frozenset({PAD_ID, BOS_ID, IN_ID, OUT_ID, END_ID})
 
-_ID_TO_CHAR = {i: chr(ord("a") + i - 6) for i in range(6, 32)}
+_ID_TO_CHAR = {SPACE_ID: " ", **{i: chr(ord("a") + i - 6) for i in range(6, 32)}}
 _CHAR_TO_ID = {v: k for k, v in _ID_TO_CHAR.items()}
-_CHAR_TO_ID[" "] = SPACE_ID
 
 VOCAB_SIZE = 32
 
