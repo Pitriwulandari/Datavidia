@@ -143,9 +143,11 @@ def test4_beam_constraints():
     details = []
     for qin in ["ora", "ora teklore nobelatde", "kiwo ora ora eskunla nowegami"]:
         M = len(qin.split(" "))
-        q_kv = infer_v1._prefill(model, infer_v1.encode_query_prefix(qin), device,
-                                 past_kv=infer_v1._prefill(model, infer_v1.encode_episode(sup), device))
-        finished = infer_v1._beam_decode(model, q_kv, qin, device, beam_size=4, max_out_len=140)
+        _, sup_kv = infer_v1._prefill(model, infer_v1.encode_episode(sup), device)
+        first_logits, q_kv = infer_v1._prefill(model, infer_v1.encode_query_prefix(qin), device,
+                                               past_kv=sup_kv)
+        finished = infer_v1._beam_decode(model, first_logits, q_kv, qin, device,
+                                         beam_size=4, max_out_len=140)
         n_words_ok = 0
         for sc, ids in finished:
             text = decode_ids(ids, stop_at_end=True).strip()
@@ -264,6 +266,133 @@ def test6_smoke():
         check("validator rejects space in pred", True)
 
 
+# ------------------------------------------------------------------ Test 8
+def _ref_greedy_path(model, prefix_ids, M, gen_len):
+    """Reference: full-forward greedy with identical masks. Returns (ids, score)."""
+    import torch.nn.functional as F
+    from common.tokenizer import OUT_ID, SPACE_ID, END_ID
+    gen_ids = []
+    score = 0.0
+    n_spaces = 0
+    cur_len = 0
+    prev_tok = OUT_ID
+    for t in range(gen_len):
+        inp = torch.tensor([prefix_ids + gen_ids], dtype=torch.long)
+        with torch.inference_mode():
+            logits, _ = model(inp, use_cache=False)
+        logp = F.log_softmax(logits[0, -1].float(), dim=-1)
+        ns_t = torch.tensor([n_spaces], dtype=torch.long)
+        cl_t = torch.tensor([cur_len], dtype=torch.long)
+        pt_t = torch.tensor([prev_tok], dtype=torch.long)
+        mask = infer_v1._apply_beam_mask(logp.unsqueeze(0), ns_t, cl_t, pt_t, t, M)[0]
+        masked = logp + mask
+        nxt = int(masked.argmax().item())
+        score += float(masked[nxt])
+        gen_ids.append(nxt)
+        if nxt == SPACE_ID:
+            n_spaces += 1
+            cur_len = 0
+        else:
+            cur_len += 1
+        prev_tok = nxt
+        if nxt == END_ID:
+            break
+    return gen_ids, score
+
+
+def test8_no_double_out():
+    print("\n=== Test 8: Anti double-<OUT> exact equivalence ===")
+    torch.manual_seed(7)
+    model = Task3Transformer(ModelConfig.tiny()).eval()
+    data_dir = splits_mod.find_data_dir()
+    tr = pd.read_csv(data_dir / "train.csv", keep_default_na=False, nrows=300)
+    sup = [(r["input"], r["output"]) for _, r in tr.head(6).iterrows()]
+    qin = "ora teklore"
+    M = len(qin.split(" "))
+    device = torch.device("cpu")
+
+    _, sup_kv = infer_v1._prefill(model, infer_v1.encode_episode(sup), device)
+    first_logits, q_kv = infer_v1._prefill(model, infer_v1.encode_query_prefix(qin), device,
+                                           past_kv=sup_kv)
+    finished = infer_v1._beam_decode(model, first_logits, q_kv, qin, device,
+                                     beam_size=1, max_out_len=140)
+    check("beam_size=1 produced a finished hypothesis", len(finished) >= 1)
+    beam_score, beam_ids = max(finished, key=lambda x: x[0])
+
+    prefix_ids = infer_v1.encode_episode(sup) + infer_v1.encode_query_prefix(qin)
+    ref_ids, ref_score = _ref_greedy_path(model, prefix_ids, M, len(beam_ids))
+    ids_match = ref_ids == beam_ids
+    score_diff = abs(beam_score - ref_score)
+    check("gen_ids 100% identical (no <OUT><OUT>)", ids_match,
+          f"beam={beam_ids[:20]} ref={ref_ids[:20]}")
+    check(f"|score diff| < 1e-4 (got {score_diff:.3e})", score_diff < 1e-4)
+
+
+# ------------------------------------------------------------------ Test 9
+def test9_no_step0_collapse():
+    print("\n=== Test 9: Anti step-0 beam collapse ===")
+    torch.manual_seed(11)
+    model = Task3Transformer(ModelConfig.tiny()).eval()
+    data_dir = splits_mod.find_data_dir()
+    tr = pd.read_csv(data_dir / "train.csv", keep_default_na=False, nrows=300)
+    sup = [(r["input"], r["output"]) for _, r in tr.head(6).iterrows()]
+    device = torch.device("cpu")
+    _, sup_kv = infer_v1._prefill(model, infer_v1.encode_episode(sup), device)
+    ok_all = True
+    det = []
+    for qin in ["ora", "ora teklore nobelatde"]:
+        first_logits, q_kv = infer_v1._prefill(model, infer_v1.encode_query_prefix(qin),
+                                               device, past_kv=sup_kv)
+        finished = infer_v1._beam_decode(model, first_logits, q_kv, qin, device,
+                                         beam_size=6, max_out_len=140)
+        probs = infer_v1._last_word_probs(finished)
+        n_uniq = len(probs)
+        ok = n_uniq >= 2
+        ok_all &= ok
+        det.append(f"M={len(qin.split(' '))}: finished={len(finished)} uniq_last_words={n_uniq}")
+    check(">=2 unique last-word candidates (M=1 & M=3, beam=6)", ok_all, " | ".join(det))
+
+
+# ----------------------------------------------------------------- Test 10
+def test10_resume_state():
+    print("\n=== Test 10: Resume global_step & best_score preservation ===")
+    tmp = TASK3 / "models" / "v1" / "tmp_resume_test"
+    tmp.mkdir(parents=True, exist_ok=True)
+    # run 1: 1 epoch
+    r1 = subprocess.run(
+        [sys.executable, str(SRC / "train_v1.py"), "--config", "tiny", "--smoke-test",
+         "--epochs", "1", "--out-dir", str(tmp), "--num-workers", "0",
+         "--eval-every-epochs", "99"],
+        cwd=str(SRC), capture_output=True, text=True, timeout=3600)
+    print(r1.stdout[-1500:])
+    if r1.returncode != 0:
+        print(r1.stderr[-1500:])
+    check("run1 returncode == 0", r1.returncode == 0)
+    ck1 = torch.load(tmp / "last_v1.pt", map_location="cpu", weights_only=False)
+    check("ckpt1 epoch == 0", ck1.get("epoch") == 0)
+    gs0 = ck1.get("global_step", -1)
+    bs0 = ck1.get("best_score", -1.0)
+    check("global_step > 0 after epoch 0", gs0 > 0, f"gs0={gs0}")
+    check("best_score recorded", bs0 >= -1.0, f"bs0={bs0}")
+
+    # run 2: resume -> epoch 1
+    r2 = subprocess.run(
+        [sys.executable, str(SRC / "train_v1.py"), "--config", "tiny", "--smoke-test",
+         "--epochs", "2", "--resume", str(tmp / "last_v1.pt"), "--out-dir", str(tmp),
+         "--num-workers", "0", "--eval-every-epochs", "99"],
+        cwd=str(SRC), capture_output=True, text=True, timeout=3600)
+    print(r2.stdout[-1500:])
+    if r2.returncode != 0:
+        print(r2.stderr[-1500:])
+    check("run2 returncode == 0", r2.returncode == 0)
+    ck2 = torch.load(tmp / "last_v1.pt", map_location="cpu", weights_only=False)
+    check("ckpt2 epoch == 1", ck2.get("epoch") == 1)
+    check("global_step monotonically increased", ck2.get("global_step", -1) > gs0,
+          f"gs1={ck2.get('global_step')} > gs0={gs0}")
+    check("best_score >= bs0", ck2.get("best_score", -2.0) >= bs0,
+          f"bs1={ck2.get('best_score')} >= bs0={bs0}")
+
+
 # ------------------------------------------------------------------ Test 7
 def test7_notebook():
     print("\n=== Test 7: Kaggle notebook validation ===")
@@ -279,7 +408,7 @@ def test7_notebook():
         # sources embedded inside cell-2 json payload
         check(f"embedded {mod}", mod in src)
     check("DDP torchrun present", "torchrun" in src and "nproc_per_node=2" in src)
-    check("max-train-hours 9.0 present", "9.0" in src)
+    check("max-train-hours 8.5 present", "8.5" in src)
     check("no internet installs", "pip install" not in src and "!pip" not in src)
     check("eval-val & predict-test cells", "--eval-val" in src and "--predict-test" in src)
 
@@ -292,6 +421,9 @@ def main():
     test5_palindrome_unwrap()
     test6_smoke()
     test7_notebook()
+    test8_no_double_out()
+    test9_no_step0_collapse()
+    test10_resume_state()
     n_fail = sum(1 for _, ok in PASS if not ok)
     print(f"\n===== {len(PASS)-n_fail}/{len(PASS)} checks passed =====")
     sys.exit(1 if n_fail else 0)

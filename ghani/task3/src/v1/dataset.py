@@ -63,9 +63,10 @@ def _build_episode_order(
     r = rng.random()
     if r < 0.60 or len(long_pool) <= 6:
         k = min(6, len(long_pool))
-        first = rng.sample(long_pool, k)
-        idx_first = set(id(p) for p in first)
-        rest = [p for p in long_pool if id(p) not in idx_first]
+        idxs = rng.sample(range(len(long_pool)), k)
+        chosen = set(idxs)
+        first = [long_pool[i] for i in idxs]
+        rest = [p for i, p in enumerate(long_pool) if i not in chosen]
         shorts = list(short_pool)
         rng.shuffle(shorts)
         rng.shuffle(rest)
@@ -81,9 +82,10 @@ def _build_episode_order(
     else:
         k = rng.choice([4, 5])
         k = min(k, len(long_pool))
-        first = rng.sample(long_pool, k)
-        idx_first = set(id(p) for p in first)
-        rest = [p for p in long_pool if id(p) not in idx_first]
+        idxs = rng.sample(range(len(long_pool)), k)
+        chosen = set(idxs)
+        first = [long_pool[i] for i in idxs]
+        rest = [p for i, p in enumerate(long_pool) if i not in chosen]
         shorts = list(short_pool)
         rng.shuffle(shorts)
         rng.shuffle(rest)

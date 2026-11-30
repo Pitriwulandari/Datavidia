@@ -99,10 +99,11 @@ else:
     cmd = [sys.executable, train_py]
 cmd += [
     "--config", "v1_base",
-    "--epochs", "30",
+    "--epochs", "45",
     "--batch-size", "8",
+    "--eval-n-machines", "40",
     "--out-dir", MODELS,
-    "--max-train-hours", "9.0",
+    "--max-train-hours", "8.5",
     "--num-workers", "4",
 ]
 # optional resume from a previous Kaggle session checkpoint

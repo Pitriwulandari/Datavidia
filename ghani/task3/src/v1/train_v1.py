@@ -74,7 +74,7 @@ def lr_at(step: int, total_steps: int, lr: float, min_lr: float, warmup_frac: fl
     warmup = max(1, int(total_steps * warmup_frac))
     if step < warmup:
         return lr * (step + 1) / warmup
-    t = (step - warmup) / max(1, total_steps - warmup)
+    t = min(1.0, (step - warmup) / max(1, total_steps - warmup))
     return min_lr + 0.5 * (lr - min_lr) * (1 + __import__("math").cos(__import__("math").pi * t))
 
 
@@ -140,13 +140,19 @@ def main() -> None:
     raw_model = model.module if ddp else model
 
     use_amp = device.type == "cuda"
-    bf16 = use_amp and torch.cuda.is_bf16_supported()
+    sm_major = torch.cuda.get_device_capability(device)[0] if use_amp else 0
+    bf16 = use_amp and torch.cuda.is_bf16_supported() and sm_major >= 8
     fp16 = use_amp and not bf16
     scaler = torch.amp.GradScaler("cuda", enabled=fp16) if fp16 else None
     autocast_dtype = torch.bfloat16 if bf16 else (torch.float16 if fp16 else torch.float32)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95),
-                            weight_decay=args.weight_decay, fused=(device.type == "cuda"))
+    fused_ok = device.type == "cuda" and sm_major >= 7
+    try:
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95),
+                                weight_decay=args.weight_decay, fused=fused_ok)
+    except RuntimeError:
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95),
+                                weight_decay=args.weight_decay, fused=False)
 
     steps_per_epoch = max(1, len(loader) // grad_accum)
     total_steps = steps_per_epoch * epochs
@@ -163,16 +169,17 @@ def main() -> None:
         if scaler is not None and "scaler_state_dict" in ckpt:
             scaler.load_state_dict(ckpt["scaler_state_dict"])
         start_epoch = ckpt.get("epoch", -1) + 1
+        global_step = ckpt.get("global_step", start_epoch * steps_per_epoch)
         best_score = ckpt.get("best_score", -1.0)
         if is_main:
-            print(f"[resume] from {args.resume} epoch={start_epoch} best={best_score:.4f}")
+            print(f"[resume] from {args.resume} epoch={start_epoch} step={global_step} best={best_score:.4f}")
 
     if is_main:
         n_params = raw_model.num_params()
         print(f"[model] params={n_params/1e6:.2f}M device={device} amp={'bf16' if bf16 else 'fp16' if fp16 else 'fp32'}")
 
     t0 = time.time()
-    stop_early = False
+    quick_score = None
     for epoch in range(start_epoch, epochs):
         if sampler is not None:
             sampler.set_epoch(epoch)
@@ -225,12 +232,18 @@ def main() -> None:
         if is_main and args.eval_every_epochs > 0 and (epoch + 1) % args.eval_every_epochs == 0:
             quick_score = quick_eval(raw_model, split, train_df, eval_n, device)
 
+        # update best_score BEFORE saving last_v1.pt so it always records the latest
+        improved = quick_score is not None and quick_score > best_score
+        if improved:
+            best_score = quick_score
+
         # save last
         if is_main:
             state = {
                 "model_state_dict": raw_model.state_dict(),
                 "config": vars(cfg) if hasattr(cfg, "__dict__") else cfg.__dict__,
                 "epoch": epoch,
+                "global_step": global_step,
                 "best_score": best_score,
                 "seed": SEED,
                 "args": vars(args),
@@ -239,34 +252,62 @@ def main() -> None:
             if scaler is not None:
                 state["scaler_state_dict"] = scaler.state_dict()
             torch.save(state, ckpt_last)
-            if quick_score is not None and quick_score > best_score:
-                best_score = quick_score
+            if improved:
                 torch.save({**state, "val_score": quick_score}, ckpt_best)
                 print(f"[epoch {epoch}] new best quick-val={quick_score:.4f} -> best_v1.pt", flush=True)
 
-        if args.max_train_hours is not None and (time.time() - t0) / 3600.0 > args.max_train_hours:
+        # centralized stop decision on rank 0 + broadcast (avoids DDP/NCCL deadlock)
+        if ddp:
+            dist.barrier()
+        stop_flag = torch.tensor(
+            [1 if (args.max_train_hours is not None
+                   and (time.time() - t0) / 3600.0 >= args.max_train_hours) else 0],
+            dtype=torch.int32, device=device)
+        if ddp:
+            dist.broadcast(stop_flag, src=0)
+        if int(stop_flag.item()) == 1:
             if is_main:
                 print(f"[stop] max-train-hours {args.max_train_hours} reached after epoch {epoch}", flush=True)
             stop_early = True
             break
 
-    # final eval on main rank (subset for smoke-test to stay fast on CPU)
-    if is_main:
+    # if the final epoch never ran quick_eval, run it once on rank 0
+    if is_main and quick_score is None and args.eval_every_epochs > 0:
+        eval_n = min(args.eval_n_machines, 20) if args.smoke_test else args.eval_n_machines
+        quick_score = quick_eval(raw_model, split, train_df, eval_n, device)
+        if quick_score is not None and quick_score > best_score:
+            best_score = quick_score
+            state = {
+                "model_state_dict": raw_model.state_dict(),
+                "config": vars(cfg) if hasattr(cfg, "__dict__") else cfg.__dict__,
+                "epoch": epochs - 1,
+                "global_step": global_step,
+                "best_score": best_score,
+                "seed": SEED,
+                "args": vars(args),
+                "optimizer_state_dict": opt.state_dict(),
+                "val_score": quick_score,
+            }
+            if scaler is not None:
+                state["scaler_state_dict"] = scaler.state_dict()
+            torch.save(state, ckpt_best)
+            torch.save({k: v for k, v in state.items() if k != "val_score"}, ckpt_last)
+            print(f"[final] quick-val={quick_score:.4f} -> best_v1.pt", flush=True)
+
+    # final eval on main rank: ONLY for --smoke-test (full --eval-val runs in notebook Cell 4)
+    if is_main and args.smoke_test:
         try:
             from infer_v1 import run_eval_val
             metrics_path = out_dir / "val_metrics_v1.json"
-            if args.smoke_test:
-                run_eval_val(raw_model, split, train_df, data_dir, device,
-                             beam_size=2, n_perms=1,
-                             max_val_machines=20, max_val_tr_machines=5,
-                             out_path=metrics_path)
-            elif not args.config == "tiny":
-                run_eval_val(raw_model, split, train_df, data_dir, device,
-                             beam_size=6, n_perms=4, out_path=metrics_path)
+            run_eval_val(raw_model, split, train_df, data_dir, device,
+                         beam_size=2, n_perms=1,
+                         max_val_machines=20, max_val_tr_machines=5,
+                         out_path=metrics_path)
         except Exception as e:  # never crash training on eval failure
             print(f"[eval] skipped/failed: {e}", flush=True)
 
     if ddp:
+        dist.barrier()
         dist.destroy_process_group()
     if is_main:
         print(f"[done] total time {(time.time()-t0)/60:.1f} min")
@@ -283,18 +324,16 @@ def quick_eval(model, split, train_df, n_machines: int, device, data_dir=None) -
         tids = sorted(split["val_T"].keys())[:n_machines]
         tr = train_df if train_df is not None else __import__("pandas").read_csv(
             data_dir / "train.csv", keep_default_na=False)
+        pairs_by_tid = splits_mod.build_pairs_by_tid(tr)
         ys, p1s, p2s = [], [], []
         model.eval()
         with torch.inference_mode():
             for tid in tids:
                 info = split["val_T"][tid]
-                sup = splits_mod.pairs_for_indices(tr, tid, info["support"])
-                g = splits_mod.machine_rows(tr, tid)
-                q_in, q_out = [], []
-                for i in info["query"]:
-                    r = g.iloc[i]
-                    q_in.append(r["input"])
-                    q_out.append(r["output"].split(" ")[-1])
+                all_pairs = pairs_by_tid[tid]
+                sup = [all_pairs[i] for i in info["support"]]
+                q_in = [all_pairs[i][0] for i in info["query"]]
+                q_out = [all_pairs[i][1].split(" ")[-1] for i in info["query"]]
                 preds = predict_machine(model, sup, q_in, device, beam_size=2, n_perms=1, seed=SEED)
                 for (p1, p2, _), y in zip(preds, q_out):
                     ys.append(y); p1s.append(p1); p2s.append(p2)

@@ -87,7 +87,8 @@ class Attention(nn.Module):
         self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
         self.o_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
 
-    def forward(self, x: torch.Tensor, past_kv, use_cache: bool):
+    def forward(self, x: torch.Tensor, past_kv, use_cache: bool,
+                rope_cos: torch.Tensor, rope_sin: torch.Tensor):
         B, T, _ = x.shape
         H, D = self.n_heads, self.head_dim
         qkv = self.qkv(x).view(B, T, 3, H, D).permute(2, 0, 3, 1, 4)  # [3,B,H,T,D]
@@ -95,9 +96,8 @@ class Attention(nn.Module):
 
         past_len = 0 if past_kv is None else past_kv[0].shape[2]
         # q and the new k/v tokens occupy absolute positions past_len..past_len+T-1
-        cos_full, sin_full = _rope_cos_sin(past_len + T, D, self.rope_base, x.device, q.dtype)
-        cos_t = cos_full[past_len : past_len + T]
-        sin_t = sin_full[past_len : past_len + T]
+        cos_t = rope_cos[past_len : past_len + T].to(q.dtype)
+        sin_t = rope_sin[past_len : past_len + T].to(q.dtype)
         q = _apply_rope(q, cos_t, sin_t)
         k = _apply_rope(k, cos_t, sin_t)
         # v unchanged
@@ -115,12 +115,12 @@ class Attention(nn.Module):
             attn_mask = None
             is_causal = True
         else:
-            # q_len>1 with existing past (e.g., appending a query prefix): explicit mask
-            # new token i may attend to all past + tokens 0..i of the new segment
-            mask = torch.full((T, kv_len), float("-inf"), device=x.device, dtype=q.dtype)
-            for i in range(T):
-                mask[i, : past_len + i + 1] = 0.0
-            attn_mask = mask.view(1, 1, T, kv_len)
+            # q_len>1 with existing past: vectorized causal mask, no Python loop
+            q_pos = past_len + torch.arange(T, device=x.device)[:, None]
+            k_pos = torch.arange(kv_len, device=x.device)[None, :]
+            neg = torch.tensor(float("-inf"), device=x.device, dtype=q.dtype)
+            zero = torch.tensor(0.0, device=x.device, dtype=q.dtype)
+            attn_mask = torch.where(k_pos > q_pos, neg, zero).view(1, 1, T, kv_len)
             is_causal = False
 
         y = F.scaled_dot_product_attention(
@@ -152,8 +152,9 @@ class Block(nn.Module):
         self.ffn = SwiGLU(cfg)
         self.drop = nn.Dropout(cfg.dropout)
 
-    def forward(self, x: torch.Tensor, past_kv, use_cache: bool):
-        a, new_kv = self.attn(self.norm1(x), past_kv, use_cache)
+    def forward(self, x: torch.Tensor, past_kv, use_cache: bool,
+                rope_cos: torch.Tensor, rope_sin: torch.Tensor):
+        a, new_kv = self.attn(self.norm1(x), past_kv, use_cache, rope_cos, rope_sin)
         x = x + self.drop(a)
         x = x + self.drop(self.ffn(self.norm2(x)))
         return x, new_kv
@@ -169,6 +170,11 @@ class Task3Transformer(nn.Module):
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         if cfg.tie_word_embeddings:
             self.lm_head.weight = self.embed.weight
+        # Precompute RoPE tables once for max_seq_len (non-persistent buffers)
+        cos, sin = _rope_cos_sin(cfg.max_seq_len, cfg.head_dim, cfg.rope_base,
+                                 torch.device("cpu"), torch.float32)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
         self.apply(self._init_weights)
 
     def _init_weights(self, m):
@@ -191,7 +197,7 @@ class Task3Transformer(nn.Module):
         new_kvs = []
         for i, blk in enumerate(self.blocks):
             pkv = past_kv[i] if past_kv is not None else None
-            x, nkv = blk(x, pkv, use_cache)
+            x, nkv = blk(x, pkv, use_cache, self.rope_cos, self.rope_sin)
             if use_cache:
                 new_kvs.append(nkv)
         x = self.norm_f(x)

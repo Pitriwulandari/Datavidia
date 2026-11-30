@@ -137,6 +137,18 @@ def load_split(
     return split
 
 
+def build_pairs_by_tid(train_df: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
+    """Single-pass lookup: task_id -> [(input, output), ...] in file order (idx 0..12)."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    for tid, inp, outp in zip(
+        train_df["task_id"].tolist(),
+        train_df["input"].tolist(),
+        train_df["output"].tolist(),
+    ):
+        out.setdefault(tid, []).append((inp, outp))
+    return out
+
+
 def machine_rows(df: pd.DataFrame, task_id: str) -> pd.DataFrame:
     """Rows of one machine in file order (idx 0..12)."""
     return df[df["task_id"] == task_id]

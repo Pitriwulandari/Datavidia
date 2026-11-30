@@ -107,11 +107,23 @@ def load_checkpoint(path, device):
     return model, ckpt
 
 
+def _amp_autocast(device):
+    """CUDA autocast context: bf16 on sm>=80, else fp16; None-context on CPU."""
+    import contextlib
+    if device.type != "cuda":
+        return contextlib.nullcontext()
+    if torch.cuda.is_bf16_supported() and torch.cuda.get_device_capability(device)[0] >= 8:
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return torch.autocast(device_type="cuda", dtype=torch.float16)
+
+
 def _prefill(model, ids: list[int], device, past_kv=None):
+    """Prefill `ids` (with optional past_kv). Returns (last_logits [1,V] float32, kv)."""
     x = torch.tensor([ids], dtype=torch.long, device=device)
     with torch.inference_mode():
-        _, kv = model(x, past_kv=past_kv, use_cache=True)
-    return kv
+        with _amp_autocast(device):
+            logits, kv = model(x, past_kv=past_kv, use_cache=True)
+    return logits[:, -1, :].float(), kv
 
 
 def _permute_pairs(pairs, perm_idx: int, seed: int):
@@ -123,80 +135,117 @@ def _permute_pairs(pairs, perm_idx: int, seed: int):
 
 # ---------------------------------------------------------------- beam search
 
-def _token_mask(scores_row: torch.Tensor, n_spaces: int, cur_len: int,
-                prev_tok: int, step: int, M: int) -> torch.Tensor:
-    """Return logit mask [V] with -inf on forbidden tokens (higher=better kept)."""
-    mask = torch.full((VOCAB_SIZE,), float("-inf"), device=scores_row.device, dtype=scores_row.dtype)
-    for t in VALID_IDS:
-        mask[t] = 0.0
-    if n_spaces < M - 1:
-        mask[END_ID] = float("-inf")
+def _apply_beam_mask(logp: torch.Tensor, n_spaces: torch.Tensor,
+                     cur_len: torch.Tensor, prev_tok: torch.Tensor,
+                     step: int, M: int) -> torch.Tensor:
+    """Vectorized additive mask [b,V] (0 keep / -inf forbid). No .item(), no loops."""
+    b = logp.shape[0]
+    dev = logp.device
+    mask = torch.full((b, VOCAB_SIZE), float("-inf"), device=dev, dtype=logp.dtype)
+    mask[:, VALID_IDS] = 0.0
+    need_more = n_spaces < (M - 1)
+    mask[need_more, END_ID] = float("-inf")
+    mask[~need_more, SPACE_ID] = float("-inf")
+    if step == 0:
+        mask[:, SPACE_ID] = float("-inf")
+        mask[:, END_ID] = float("-inf")
     else:
-        mask[SPACE_ID] = float("-inf")
-    if step == 0 or prev_tok == SPACE_ID:
-        mask[SPACE_ID] = float("-inf")
-        mask[END_ID] = float("-inf")
-    if cur_len >= MAX_WORD_LEN:
-        for t in LETTER_IDS:
-            mask[t] = float("-inf")
-        # force SPACE or END per word-count state (already unmasked appropriately)
+        at_start = prev_tok == SPACE_ID
+        mask[at_start, SPACE_ID] = float("-inf")
+        mask[at_start, END_ID] = float("-inf")
+    too_long = cur_len >= MAX_WORD_LEN
+    mask[too_long, 6:32] = float("-inf")
     return mask
 
 
 @torch.inference_mode()
-def _beam_decode(model, kv, query_inp: str, device, beam_size: int,
-                 max_out_len: int) -> list[tuple[float, list[int]]]:
-    """Constrained beam search. Returns finished hypotheses (score, generated_ids).
+def _beam_decode(model, first_logits, kv, query_inp: str, device,
+                 beam_size: int, max_out_len: int) -> list[tuple[float, list[int]]]:
+    """Constrained beam search driven by prefill logits (NO double-<OUT>).
 
-    generated_ids = output-side tokens only (chars/space/END), END inclusive.
+    first_logits: [1,V] logits predicting the first output token (position right
+    after the query prefix's <OUT>). kv: [1,H,T,D] cache through that <OUT>.
+    Returns finished hypotheses (score, generated_ids incl. END).
     """
     M = len(query_inp.split(" "))
-    B = beam_size
-    # expand kv [1,H,T,D] -> [B,H,T,D]
-    kv = tuple((k.repeat(B, 1, 1, 1), v.repeat(B, 1, 1, 1)) for k, v in kv)
-
-    scores = torch.zeros(B, device=device)
-    n_spaces = torch.zeros(B, dtype=torch.long, device=device)
-    cur_len = torch.zeros(B, dtype=torch.long, device=device)
-    prev_tok = torch.full((B,), OUT_ID, dtype=torch.long, device=device)
-    beam_ids: list[list[int]] = [[] for _ in range(B)]
-    last_tok = torch.full((B,), OUT_ID, dtype=torch.long, device=device)
     finished: list[tuple[float, list[int]]] = []
 
+    # ---------------- step 0: expand single prefill row into <=beam_size beams
+    n_spaces = torch.zeros(1, dtype=torch.long, device=device)
+    cur_len = torch.zeros(1, dtype=torch.long, device=device)
+    prev_tok = torch.full((1,), OUT_ID, dtype=torch.long, device=device)
+    scores = torch.zeros(1, device=device)
+    beam_ids: list[list[int]] = [[]]
+
+    logp = F.log_softmax(first_logits.reshape(1, -1).float(), dim=-1)  # [1,V]
+    mask = _apply_beam_mask(logp, n_spaces, cur_len, prev_tok, 0, M)
+    cand = scores.unsqueeze(1) + logp + mask
+    flat = cand.reshape(-1)
+    k = min(beam_size, flat.numel())
+    top_scores, top_idx = torch.topk(flat, k)
+    ts_l = top_scores.tolist()
+    ti_l = top_idx.tolist()
+    new_scores_l, new_ns_l, new_cl_l, new_pt_l, new_ids_l = [], [], [], [], []
+    for j in range(k):
+        t = ti_l[j] % VOCAB_SIZE
+        sc = ts_l[j]
+        if sc == float("-inf"):
+            continue  # topk padding when fewer finite candidates than k
+        ids = [t]
+        if t == END_ID:
+            finished.append((sc, ids))
+            continue
+        new_scores_l.append(sc)
+        new_ns_l.append(0)
+        new_cl_l.append(1)
+        new_pt_l.append(t)
+        new_ids_l.append(ids)
+    if not new_scores_l:
+        return finished
+
+    nact = len(new_scores_l)
+    kv = tuple((kk.repeat(nact, 1, 1, 1), vv.repeat(nact, 1, 1, 1)) for kk, vv in kv)
+    scores = torch.tensor(new_scores_l, device=device)
+    n_spaces = torch.tensor(new_ns_l, dtype=torch.long, device=device)
+    cur_len = torch.tensor(new_cl_l, dtype=torch.long, device=device)
+    prev_tok = torch.tensor(new_pt_l, dtype=torch.long, device=device)
+    beam_ids = new_ids_l
+    last_tok = prev_tok.clone()
+
+    # ---------------- steps >= 1
     max_steps = min(max_out_len, M * (MAX_WORD_LEN + 1) + 2)
-    for step in range(max_steps):
+    for step in range(1, max_steps):
         if scores.numel() == 0:
             break
-        logits, new_kv = model(last_tok.unsqueeze(1), past_kv=kv, use_cache=True)
+        with _amp_autocast(device):
+            logits, new_kv = model(last_tok.unsqueeze(1), past_kv=kv, use_cache=True)
         logp = F.log_softmax(logits[:, -1].float(), dim=-1)  # [b,V]
-        b = logp.shape[0]
-        # build masks per beam
-        masked = logp.clone()
-        for i in range(b):
-            m = _token_mask(logp[i], int(n_spaces[i]), int(cur_len[i]),
-                            int(prev_tok[i]), step, M)
-            masked[i] = logp[i] + m
-        cand = scores.unsqueeze(1) + masked  # [b,V]
+        mask = _apply_beam_mask(logp, n_spaces, cur_len, prev_tok, step, M)
+        cand = scores.unsqueeze(1) + logp + mask
         flat = cand.reshape(-1)
-        k = min(beam_size, flat.numel())
+        k = min(2 * beam_size, flat.numel())
         top_scores, top_idx = torch.topk(flat, k)
-        parent = top_idx // VOCAB_SIZE
-        tok = (top_idx % VOCAB_SIZE).long()
+        ts_l = top_scores.tolist()
+        ti_l = top_idx.tolist()
+        ns_l = n_spaces.tolist()
+        cl_l = cur_len.tolist()
 
         new_scores_l, new_ns_l, new_cl_l, new_pt_l = [], [], [], []
-        new_ids_l, sel_parent_l = [], []
-        kv_parent_idx = []
+        new_ids_l, kv_parent_idx = [], []
         for j in range(k):
-            p = int(parent[j])
-            t = int(tok[j])
-            sc = float(top_scores[j])
+            p = ti_l[j] // VOCAB_SIZE
+            t = ti_l[j] % VOCAB_SIZE
+            sc = ts_l[j]
+            if sc == float("-inf"):
+                continue  # topk padding when fewer finite candidates than k
             ids = beam_ids[p] + [t]
-            ns = int(n_spaces[p]) + (1 if t == SPACE_ID else 0)
-            cl = 0 if t == SPACE_ID else int(cur_len[p]) + 1
             if t == END_ID:
                 finished.append((sc, ids))
                 continue
-            sel_parent_l.append(p)
+            if len(new_scores_l) >= beam_size:
+                continue  # keep at most beam_size active beams (top-scored first)
+            ns = ns_l[p] + (1 if t == SPACE_ID else 0)
+            cl = 0 if t == SPACE_ID else cl_l[p] + 1
             kv_parent_idx.append(p)
             new_scores_l.append(sc)
             new_ns_l.append(ns)
@@ -204,9 +253,17 @@ def _beam_decode(model, kv, query_inp: str, device, beam_size: int,
             new_pt_l.append(t)
             new_ids_l.append(ids)
 
-        if not sel_parent_l:
+        # early stopping: enough finished and no active beam can beat the
+        # beam_size-th best finished hypothesis
+        if len(finished) >= beam_size:
+            fs = sorted(finished, key=lambda x: -x[0])
+            thresh = fs[beam_size - 1][0]
+            best_active = new_scores_l[0] if new_scores_l else float("-inf")
+            if best_active <= thresh:
+                break
+
+        if not new_scores_l:
             break
-        # gather kv for surviving beams
         pidx = torch.tensor(kv_parent_idx, device=device)
         kv = tuple((kk.index_select(0, pidx), vv.index_select(0, pidx)) for kk, vv in new_kv)
         scores = torch.tensor(new_scores_l, device=device)
@@ -214,7 +271,7 @@ def _beam_decode(model, kv, query_inp: str, device, beam_size: int,
         cur_len = torch.tensor(new_cl_l, dtype=torch.long, device=device)
         prev_tok = torch.tensor(new_pt_l, dtype=torch.long, device=device)
         beam_ids = new_ids_l
-        last_tok = torch.tensor(new_pt_l, dtype=torch.long, device=device)
+        last_tok = prev_tok.clone()
 
     return finished
 
@@ -251,11 +308,12 @@ def _decode_candidates(model, support_pairs, query_inputs, device,
     for perm_idx in range(n_perms):
         pairs = _permute_pairs(support_pairs, perm_idx, seed)
         sup_ids = encode_episode(pairs)
-        sup_kv = _prefill(model, sup_ids, device)
+        _, sup_kv = _prefill(model, sup_ids, device)
         for qi, qinp in enumerate(query_inputs):
             q_ids = encode_query_prefix(qinp)
-            q_kv = _prefill(model, q_ids, device, past_kv=sup_kv)
-            finished = _beam_decode(model, q_kv, qinp, device, beam_size, max_out_len)
+            first_logits, q_kv = _prefill(model, q_ids, device, past_kv=sup_kv)
+            finished = _beam_decode(model, first_logits, q_kv, qinp, device,
+                                    beam_size, max_out_len)
             probs = _last_word_probs(finished)
             for w, p in probs.items():
                 combined[qi][w] += p / n_perms
@@ -325,22 +383,23 @@ def predict_machine(model, support_pairs, query_inputs, device,
 
 # -------------------------------------------------------------------- eval val
 
-def _val_records(model, split, train_df, data_dir, device,
+def _val_records(model, split, pairs_by_tid, data_dir, device,
                  beam_size, n_perms, max_val_t=None, max_val_tr=None):
+    import time
     records = []
     tids_T = sorted(split["val_T"].keys())
     if max_val_t:
         tids_T = tids_T[:max_val_t]
-    for tid in tids_T:
+    t0 = time.time()
+    for mi, tid in enumerate(tids_T):
+        if mi and mi % 100 == 0:
+            print(f"[eval_val_T] {mi}/{len(tids_T)} machines, {time.time()-t0:.0f}s", flush=True)
         info = split["val_T"][tid]
-        sup = splits_mod.pairs_for_indices(train_df, tid, info["support"])
-        g = splits_mod.machine_rows(train_df, tid)
-        q_in, ys, mws = [], [], []
-        for i in info["query"]:
-            r = g.iloc[i]
-            q_in.append(r["input"])
-            ys.append(r["output"].split(" ")[-1])
-            mws.append(len(r["input"].split(" ")))
+        all_pairs = pairs_by_tid[tid]
+        sup = [all_pairs[i] for i in info["support"]]
+        q_in = [all_pairs[i][0] for i in info["query"]]
+        ys = [all_pairs[i][1].split(" ")[-1] for i in info["query"]]
+        mws = [len(q.split(" ")) for q in q_in]
         preds = predict_machine(model, sup, q_in, device, beam_size=beam_size,
                                 n_perms=n_perms, seed=SEED)
         fam = classify_machine_family(sup)
@@ -350,16 +409,16 @@ def _val_records(model, split, train_df, data_dir, device,
     tids_TR = sorted(split["val_TR"].keys())
     if max_val_tr:
         tids_TR = tids_TR[:max_val_tr]
-    for tid in tids_TR:
+    t0 = time.time()
+    for mi, tid in enumerate(tids_TR):
+        if mi and mi % 100 == 0:
+            print(f"[eval_val_TR] {mi}/{len(tids_TR)} machines, {time.time()-t0:.0f}s", flush=True)
         info = split["val_TR"][tid]
-        sup = splits_mod.pairs_for_indices(train_df, tid, info["context"])
-        g = splits_mod.machine_rows(train_df, tid)
-        q_in, ys, mws = [], [], []
-        for i in info["query"]:
-            r = g.iloc[i]
-            q_in.append(r["input"])
-            ys.append(r["output"].split(" ")[-1])
-            mws.append(len(r["input"].split(" ")))
+        all_pairs = pairs_by_tid[tid]
+        sup = [all_pairs[i] for i in info["context"]]
+        q_in = [all_pairs[i][0] for i in info["query"]]
+        ys = [all_pairs[i][1].split(" ")[-1] for i in info["query"]]
+        mws = [len(q.split(" ")) for q in q_in]
         preds = predict_machine(model, sup, q_in, device, beam_size=beam_size,
                                 n_perms=n_perms, seed=SEED)
         fam = classify_machine_family(sup)
@@ -372,7 +431,8 @@ def _val_records(model, split, train_df, data_dir, device,
 def run_eval_val(model, split, train_df, data_dir, device,
                  beam_size=6, n_perms=4, max_val_machines=None,
                  max_val_tr_machines=None, out_path=None):
-    records = _val_records(model, split, train_df, data_dir, device,
+    pairs_by_tid = splits_mod.build_pairs_by_tid(train_df)
+    records = _val_records(model, split, pairs_by_tid, data_dir, device,
                            beam_size, n_perms, max_val_machines, max_val_tr_machines)
     report = evaluate_records(records)
     # palindrome machine count over evaluated val_T machines
@@ -382,7 +442,7 @@ def run_eval_val(model, split, train_df, data_dir, device,
     n_pal = 0
     for tid in tids_T:
         info = split["val_T"][tid]
-        sup = splits_mod.pairs_for_indices(train_df, tid, info["support"])
+        sup = [pairs_by_tid[tid][i] for i in info["support"]]
         if detect_palindrome_support(sup):
             n_pal += 1
     report["n_palindrome_machines_valT"] = n_pal
@@ -428,16 +488,21 @@ def run_predict_test(model, split, train_df, data_dir, device,
     sample_sub_path = Path(sample_sub_path) if sample_sub_path else data_dir / "sample_submission.csv"
     sample_sub = pd.read_csv(sample_sub_path, keep_default_na=False)
 
+    pairs_by_tid = splits_mod.build_pairs_by_tid(train_df)
     groups = _test_machine_groups(test_df)
     if max_test_machines:
         groups = groups[:max_test_machines]
 
+    import time
     pred_by_row = {}
     pal_count = 0
-    for tid, sup, queries in groups:
+    t0 = time.time()
+    for mi, (tid, sup, queries) in enumerate(groups):
+        if mi and mi % 100 == 0:
+            print(f"[predict_test] {mi}/{len(groups)} machines, {time.time()-t0:.0f}s", flush=True)
         if sup is None:
             # TR machine: use all 13 train.csv rows as support
-            sup = splits_mod.pairs_for_indices(train_df, tid, list(range(13)))
+            sup = pairs_by_tid[tid]
         if detect_palindrome_support(sup):
             pal_count += 1
         q_in = [q for _, q in queries]
