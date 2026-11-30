@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[4]
 DATA_DIR = ROOT / "Task-3-Datavidia-11.0"
 VOWELS = set("aeiou")
 

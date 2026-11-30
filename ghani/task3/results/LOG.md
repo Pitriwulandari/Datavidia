@@ -7,7 +7,7 @@
   1. **NO External Data & NO Synthetic Data** (*hanya data asli `train.csv` & support `test.csv`*).
   2. **NO LLM / AutoML / GenAI** untuk menghasilkan/memeriksa prediksi; **NO hardcoding / dependency pada `task_id` uji tertentu**.
   3. Wajib **Reproducible (`SEED = 42`)** dan **Zero-Retraining Inference** dengan bobot tersimpan (`.pt`, `.joblib`, dll.).
-- **Target Utama:** **Peringkat #1** (benchmark awal Leaderboard 30 Nov 2026 13:39 WIB: `#1 = 0.86453`).
+- **Target Utama:** **Peringkat #1** (benchmark Leaderboard 30 Nov 2026 ~14:18 WIB: `#1 Krocoilo = 0.95744`, `#2 sistemhitam = 0.86453`, `#3 bikin ai pake ai = 0.83758`).
 
 ## Skema Validasi Wajib (Sesuai Pembagian Panitia)
 - **Split per Mesin (`GroupKFold` / `GroupShuffleSplit` berdasarkan `task_id`)** untuk evaluasi mesin baru `T`: dari `30.600` mesin `TR`, pisahkan *validation machines* terpisah di luar mesin latih, lalu untuk tiap mesin validasi simulasikan kondisi `T` (**6 kalimat asli sebagai `support`, 5 kalimat asli sisanya sebagai `query`**).
@@ -17,4 +17,4 @@
 
 | Versi | Folder Kode | Folder Model | File Submission | CV `Accuracy@2` (T / TR / Total) | LB Public | Ringkasan Pendekatan |
 |---|---|---|---|---|---|---|
-| **v0 (EDA Forensik)** | [src/eda_forensic_task3.py](../src/eda_forensic_task3.py), [src/eda_deep_task3.py](../src/eda_deep_task3.py) | - | - | *(audit data mentah selesai)* | - | **Fakta Empiris Kunci:** (1) `300/300` kata input sama antara train & test; (2) **`0/4700 (0,00%)`** kata target query muncul di support/train mesinnya sendiri (*wajib generalisasi aturan/karakter*, cakupan huruf support `T` `99,93%`); (3) **Deterministik 100%** pada `(tid, word_pos_0)` (`5170/5170`) & `(tid, full_in_prefix, word)` (`5325/5325`); (4) `(tid, prev_out_word, word)` cocok `93,64%` (`6320/6749`), menandakan *state* terbatas di antara kata; (5) Mesin beragam (pergeseran huruf bertahap/stateful siklus-4 seperti `TR00000`, epentesis/inversi vokal `TR00001`, rotasi suku kata + akhiran `-n` `T10164`, palindrom cermin `T10081`). |
+| **v0 (EDA Forensik)** | [src/v0/eda_forensic_task3.py](../src/v0/eda_forensic_task3.py), [src/v0/eda_deep_task3.py](../src/v0/eda_deep_task3.py) | - | - | *(audit data mentah selesai)* | - | **Fakta Empiris Kunci:** (1) `300/300` kata input sama antara train & test; (2) **`0/4700 (0,00%)`** kata target query muncul di support/train mesinnya sendiri (*wajib generalisasi aturan/karakter*, cakupan huruf support `T` `99,93%`); (3) **Deterministik 100%** pada `(tid, word_pos_0)` (`5170/5170`) & `(tid, full_in_prefix, word)` (`5325/5325`); (4) `(tid, prev_out_word, word)` cocok `93,64%` (`6320/6749`), menandakan *state* terbatas di antara kata; (5) Mesin beragam (pergeseran huruf bertahap/stateful siklus-4 seperti `TR00000`, epentesis/inversi vokal `TR00001`, rotasi suku kata + akhiran `-n` `T10164`, palindrom cermin `T10081`). |
