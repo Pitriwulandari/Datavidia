@@ -70,7 +70,11 @@ def _forward_machine(model, support_pairs, query_inputs, device,
     batch = collate_v3([item], pad_multiple=64)
     dev = {k: (v.to(device) if torch.is_tensor(v) else v)
            for k, v in batch.items() if k != "meta"}
-    with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
+    amp_dtype = (torch.bfloat16
+                 if (device.type == "cuda" and torch.cuda.is_bf16_supported()
+                     and torch.cuda.get_device_capability(device)[0] >= 8)
+                 else torch.float16)
+    with torch.autocast(device_type="cuda", dtype=amp_dtype,
                         enabled=device.type == "cuda"):
         logits, mix, _ = model(dev)
     return logits.float().cpu().numpy(), mix.float().cpu().numpy()
@@ -86,18 +90,20 @@ def _decode_candidates(logits_q, mix_q):
         # greedy path: pos0 cannot be EOS
         path = []
         ll = []
+        eos_lp = 0.0
         for j in range(L):
             row = logp[k, j].clone()
             if j == 0:
                 row[EOS_ID] = -1e9
             c = int(row.argmax())
             if c == EOS_ID:
+                eos_lp = float(row[EOS_ID])
                 break
             path.append(c)
             ll.append(float(row[c]))
         if not path:
             continue
-        base = float(mix_lp[k]) + sum(ll)
+        base = float(mix_lp[k]) + sum(ll) + eos_lp   # EOS logp included
         s = "".join(OI2A[c] for c in path)
         cands[s] = max(cands.get(s, -1e18), base)
         # single-position runner-up flips
@@ -112,6 +118,16 @@ def _decode_candidates(logits_q, mix_q):
             vs = "".join(OI2A[c] for c in var)
             delta = float(row[alt]) - ll[j]
             cands[vs] = max(cands.get(vs, -1e18), base + delta)
+        # optional L-1 truncation candidate (off-by-one length errors)
+        if 1 < len(path) < L:
+            j = len(path)
+            trunc = path[:-1]
+            ts = "".join(OI2A[c] for c in trunc)
+            # score: drop last char ll[-1], EOS moves from pos j to j-1
+            t_base = (base - ll[-1]
+                      - float(logp[k, j, EOS_ID])
+                      + float(logp[k, j - 1, EOS_ID]))
+            cands[ts] = max(cands.get(ts, -1e18), t_base)
     return cands
 
 
@@ -128,22 +144,72 @@ def _top2(cands):
     return p1, p2, top
 
 
-def predict_machine_v3(model, support_pairs, query_inputs, device,
-                       n_perms=4, seed=SEED):
-    """-> list of (p1, p2, info) per query."""
-    n_q = len(query_inputs)
-    agg = [dict() for _ in range(n_q)]      # str -> list of logscores
+def _perm_items(support_pairs, query_inputs, n_perms, seed):
+    """Build collate-ready items for each support permutation."""
+    from dataset_v3 import FEAT_KEYS, INT_KEYS
+    items = []
     for pi in range(n_perms):
-        logits, mix = _forward_machine(model, support_pairs, query_inputs,
-                                       device, perm_idx=pi if n_perms > 1 else None,
-                                       seed=seed)
+        pairs = list(support_pairs)
+        if n_perms > 1:
+            rng = random.Random(seed * 131 + pi)
+            order = list(range(len(pairs)))
+            rng.shuffle(order)
+            pairs = [pairs[i] for i in order]
+        acc, slot_infos, meta = pack_episode(
+            pairs, [(q, None) for q in query_inputs])
+        d = acc.finalize(8192)
+        item = {"tid": "", "midx": pi, "valid_len": d["valid_len"],
+                "group_id": meta["group_id"][:d["valid_len"]],
+                "rope_pos": meta["rope_pos"][:d["valid_len"]],
+                "slot_infos": [(s, None, None) for s, _, _ in slot_infos],
+                "n_query": len(slot_infos)}
+        for k in FEAT_KEYS:
+            item[k] = d[k][:d["valid_len"]]
+        items.append(item)
+    return items
+
+
+def _forward_items(model, items, device, chunk=8):
+    """Batched forward over perm items. Returns list of
+    (logits [n_items*n_q,K,22,27], mix [n_items*n_q,K], n_items)."""
+    amp_dtype = (torch.bfloat16
+                 if (device.type == "cuda" and torch.cuda.is_bf16_supported()
+                     and torch.cuda.get_device_capability(device)[0] >= 8)
+                 else torch.float16)
+    outs = []
+    for s in range(0, len(items), chunk):
+        sub = items[s:s + chunk]
+        batch = collate_v3(sub, pad_multiple=64)
+        dev = {k: (v.to(device) if torch.is_tensor(v) else v)
+               for k, v in batch.items() if k != "meta"}
+        with torch.no_grad(), torch.autocast(
+                device_type="cuda", dtype=amp_dtype,
+                enabled=device.type == "cuda"):
+            logits, mix, _ = model(dev)
+        outs.append((logits.float().cpu().numpy(),
+                     mix.float().cpu().numpy(), len(sub)))
+    return outs
+
+
+def predict_machine_v3(model, support_pairs, query_inputs, device,
+                       n_perms=8, seed=SEED):
+    """-> list of (p1, p2, info) per query. Batched TTA forward."""
+    n_q = len(query_inputs)
+    items = _perm_items(support_pairs, query_inputs, n_perms, seed)
+    chunks = _forward_items(model, items, device)
+    agg = [dict() for _ in range(n_q)]
+    for logits, mix, n_it in chunks:
+        # rows ordered item-major: item i contributes n_q consecutive rows
+        logits = logits.reshape(n_it, n_q, *logits.shape[1:])
+        mix = mix.reshape(n_it, n_q, mix.shape[-1])
         for qi in range(n_q):
-            c = _decode_candidates(logits[qi], mix[qi])
-            for s, sc in c.items():
-                agg[qi].setdefault(s, []).append(sc)
+            for pi in range(n_it):
+                c = _decode_candidates(logits[pi, qi], mix[pi, qi])
+                for st, sc in c.items():
+                    agg[qi].setdefault(st, []).append(sc)
     out = []
     for qi in range(n_q):
-        merged = {s: float(np.logaddexp.reduce(v)) for s, v in agg[qi].items()}
+        merged = {st: float(np.logaddexp.reduce(v)) for st, v in agg[qi].items()}
         p1, p2, top = _top2(merged)
         out.append((p1, p2, {"top10": top, "n_cands": len(merged)}))
     return out
@@ -338,7 +404,7 @@ def main():
     p.add_argument("--merge-shards", default=None)
     p.add_argument("--shard-idx", type=int, default=0)
     p.add_argument("--num-shards", type=int, default=1)
-    p.add_argument("--n-perms", type=int, default=4)
+    p.add_argument("--n-perms", type=int, default=8)
     p.add_argument("--max-val-machines", type=int, default=None)
     p.add_argument("--max-val-tr-machines", type=int, default=None)
     p.add_argument("--max-test-machines", type=int, default=None)

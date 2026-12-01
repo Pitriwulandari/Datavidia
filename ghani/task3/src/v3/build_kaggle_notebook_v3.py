@@ -11,6 +11,7 @@ _HERE = Path(__file__).resolve()
 SRC_DIR = _HERE.parent.parent  # ghani/task3/src
 OUT_IPYNB = _HERE.parents[2] / "notebooks" / "v3" / "kaggle_train_infer_v3.ipynb"
 OUT_RECOVER_IPYNB = _HERE.parents[2] / "notebooks" / "v3" / "kaggle_recover_infer_v3.ipynb"
+OUT_COLAB_IPYNB = _HERE.parents[2] / "notebooks" / "v3" / "colab_train_infer_v3.ipynb"
 
 SOURCE_FILES = [
     "common/__init__.py",
@@ -87,7 +88,7 @@ def _materialize_cell() -> str:
     )
 
 
-CELL3 = r'''# Cell 3 — Training v3_base (DDP 2-GPU auto + 8.5h budget + auto-resume)
+CELL3 = r'''# Cell 3 — Training v3_base (DDP 2-GPU auto + 6.8h budget + auto-resume)
 import os, sys, glob, subprocess
 import torch
 
@@ -103,11 +104,12 @@ else:
     cmd = [sys.executable, train_py]
 cmd += [
     "--config", "v3_base",
-    "--epochs", "36",
+    "--epochs", "30",
     "--batch-size", "8",
+    "--accum", "4",
     "--eval-every", "3",
     "--out-dir", MODELS,
-    "--max-train-hours", "8.5",
+    "--max-train-hours", "6.8",
     "--num-workers", "4",
 ]
 resumes = sorted(glob.glob("/kaggle/input/**/*last_v3.pt", recursive=True))
@@ -120,7 +122,7 @@ print("training cell done")
 '''
 
 
-_CELL45_TMPL = r'''# Cell @CELL_NO@ — @TITLE@ (beam=6, n_perms=4, 2-GPU sharded inference)
+_CELL45_TMPL = r'''# Cell @CELL_NO@ — @TITLE@ (n_perms=8, 2-GPU sharded inference)
 import os, sys, subprocess, json, glob
 import torch
 
@@ -146,7 +148,7 @@ for s in range(nshards):
     cmd = [sys.executable, infer_py,
            "--checkpoint", ckpt,
            mode_flag,
-           "--n-perms", "4",
+           "--n-perms", "8",
            "--shard-idx", str(s),
            "--num-shards", str(nshards),
            "--work-dir", SHARDS,
@@ -291,7 +293,7 @@ else:
         env["PYTHONUNBUFFERED"] = "1"
         cmd = [sys.executable, infer_py,
                "--checkpoint", ckpt, "--eval-val",
-               "--n-perms", "4",
+               "--n-perms", "8",
                "--shard-idx", str(s), "--num-shards", str(nshards),
                "--work-dir", SHARDS,
                "--data-dir", os.environ["TASK3_DATA_DIR"]]
@@ -312,7 +314,7 @@ with open("/kaggle/working/val_metrics_v3.json") as f:
     print(json.dumps(json.load(f), indent=2))
 '''
 
-RECOVER_CELL4 = r'''# Cell 4 — Test Prediction & Submission Validation (2-GPU sharded, beam=6, n_perms=4)
+RECOVER_CELL4 = r'''# Cell 4 — Test Prediction & Submission Validation (2-GPU sharded, n_perms=8)
 import os, sys, subprocess, json, glob, hashlib
 import torch, pandas as pd
 
@@ -335,7 +337,7 @@ for s in range(nshards):
     cmd = [sys.executable, infer_py,
            "--checkpoint", ckpt,
            "--predict-test",
-           "--n-perms", "4",
+           "--n-perms", "8",
            "--shard-idx", str(s),
            "--num-shards", str(nshards),
            "--work-dir", SHARDS,
@@ -366,6 +368,199 @@ for p in ["val_metrics_v3.json", "val_probs_v3.json", "sub_v3_task3.csv", "test_
     fp = os.path.join("/kaggle/working", p)
     print(" ", p, os.path.getsize(fp) if os.path.exists(fp) else "MISSING")
 '''
+
+
+# ============================================================ COLAB PRO ====
+COLAB_CELL1 = r'''# Colab Cell 1 — Mount Google Drive 5TB + Auto-Detect GPU/VRAM + Data Path
+import os, sys, glob, json, random, subprocess
+import numpy as np
+import torch
+
+SEED = 42
+random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
+
+print("torch", torch.__version__, "| cuda:", torch.cuda.is_available())
+
+from google.colab import drive
+drive.mount("/content/drive")
+
+if torch.cuda.is_available():
+    props = torch.cuda.get_device_properties(0)
+    vram_gb = props.total_memory / 1e9
+    print("GPU:", props.name, f"VRAM={vram_gb:.1f} GB",
+          "| cc:", props.major, props.minor)
+    if vram_gb >= 38:      # A100 40/80GB
+        BS, ACCUM, EPOCHS = 32, 2, 36
+    elif vram_gb >= 20:    # L4 24GB
+        BS, ACCUM, EPOCHS = 16, 4, 36
+    else:                  # T4 / V100 fallback
+        BS, ACCUM, EPOCHS = 8, 8, 30
+    print(f"CONFIG -> BS={BS} ACCUM={ACCUM} EPOCHS={EPOCHS}")
+else:
+    raise AssertionError("No GPU detected — Colab Pro butuh GPU (A100/L4/T4)")
+
+# --- locate data: prefer Drive folder, fallback /content ---
+CANDIDATES = [
+    "/content/drive/MyDrive/datavidia_task3/data",
+    "/content/data",
+    "/content",
+]
+DATA_DIR = None
+for base in CANDIDATES:
+    for root, dirs, files in os.walk(base):
+        if "train.csv" in files and "test.csv" in files:
+            DATA_DIR = root
+            break
+    if DATA_DIR:
+        break
+if DATA_DIR is None:
+    raise AssertionError(
+        "train.csv/test.csv tidak ditemukan! Letakkan dataset Task-3 di "
+        "Google Drive pada folder: MyDrive/datavidia_task3/data/ "
+        "(upload train.csv, test.csv, sample_submission.csv di sana).")
+os.environ["TASK3_DATA_DIR"] = DATA_DIR
+print("DATA_DIR =", DATA_DIR)
+
+MODELS_DIR = "/content/drive/MyDrive/datavidia_task3/models_v3"
+os.makedirs(MODELS_DIR, exist_ok=True)
+WORK = "/content/task3_work"
+SRC = "/content/task3_src"
+os.makedirs(WORK, exist_ok=True)
+print("MODELS_DIR (persisten di Drive):", MODELS_DIR)
+'''
+
+COLAB_CELL2 = r'''# Colab Cell 2 — Materialize common/ + v3/ (0 drift) + TASK3_DATA_DIR
+import json
+from pathlib import Path
+
+_files = json.loads(@PAYLOAD@)
+SRC = Path("/content/task3_src")
+for rel, content in _files.items():
+    fp = SRC / rel
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text(content, encoding="utf-8")
+for pp in [str(SRC), str(SRC / "v3")]:
+    if pp not in sys.path:
+        sys.path.insert(0, pp)
+print("materialized", len(_files), "files ->", SRC)
+'''
+
+COLAB_CELL3 = r'''# Colab Cell 3 — Training v3_base (1 GPU, Auto-Resume dari Drive)
+import os, sys, subprocess
+
+train_py = "/content/task3_src/v3/train_v3.py"
+MODELS_DIR = "/content/drive/MyDrive/datavidia_task3/models_v3"
+# re-detect VRAM (Cell variables persist, but keep it robust)
+vram = torch.cuda.get_device_properties(0).total_memory / 1e9
+if vram >= 38:
+    BS, ACCUM, EPOCHS = 32, 2, 36
+elif vram >= 20:
+    BS, ACCUM, EPOCHS = 16, 4, 36
+else:
+    BS, ACCUM, EPOCHS = 8, 8, 30
+
+cmd = [sys.executable, train_py,
+       "--config", "v3_base",
+       "--epochs", str(EPOCHS),
+       "--batch-size", str(BS),
+       "--accum", str(ACCUM),
+       "--eval-every", "3",
+       "--eval-n-perms", "1",
+       "--out-dir", MODELS_DIR,
+       "--max-train-hours", "11.0",
+       "--num-workers", "2"]
+last = os.path.join(MODELS_DIR, "last_v3.pt")
+if os.path.exists(last):
+    cmd += ["--resume", last]
+    print("auto-resume:", last)
+print("RUN:", " ".join(cmd))
+subprocess.run(cmd, check=True, cwd="/content")
+print("training done ->", MODELS_DIR)
+'''
+
+COLAB_CELL45_TMPL = r'''# Colab Cell @N@ — @TITLE@ (n_perms=8, single-GPU batched TTA)
+import os, sys, subprocess, json, glob, hashlib
+import pandas as pd
+
+infer_py = "/content/task3_src/v3/infer_v3.py"
+MODELS_DIR = "/content/drive/MyDrive/datavidia_task3/models_v3"
+ckpt = os.path.join(MODELS_DIR, "best_v3.pt")
+if not os.path.exists(ckpt):
+    ckpt = os.path.join(MODELS_DIR, "last_v3.pt")
+assert os.path.exists(ckpt), "checkpoint tidak ditemukan di Drive!"
+print("ckpt =", ckpt)
+
+mode_flag = "--@MODE@"
+cmd = [sys.executable, infer_py,
+       "--checkpoint", ckpt,
+       mode_flag,
+       "--n-perms", "8",
+       "--shard-idx", "0",
+       "--num-shards", "1",
+       "--work-dir", "/content/task3_work",
+       "--data-dir", os.environ["TASK3_DATA_DIR"],
+       "--out", "@OUT_PATH@",
+       "--out-probs", "@OUT_PROBS@"] + @EXTRA@
+print("RUN:", " ".join(cmd))
+subprocess.run(cmd, check=True, cwd="/content")
+# persist outputs ke Drive juga
+import shutil
+for f in ["@OUT_NAME@", "@PROBS_NAME@"]:
+    src = "/content/task3_work/" + os.path.basename(f)
+    if os.path.exists(src):
+        shutil.copy2(src, os.path.join(MODELS_DIR, os.path.basename(f)))
+@TAIL@
+'''
+
+COLAB_CELL4 = (COLAB_CELL45_TMPL
+    .replace("@N@", "4").replace("@TITLE@", "Full Validation")
+    .replace("@MODE@", "eval-val").replace("@EXTRA@", "[]")
+    .replace("@OUT_PATH@", "/content/drive/MyDrive/datavidia_task3/models_v3/val_metrics_v3.json")
+    .replace("@OUT_PROBS@", "/content/drive/MyDrive/datavidia_task3/models_v3/val_probs_v3.json")
+    .replace("@OUT_NAME@", "val_metrics_v3.json")
+    .replace("@PROBS_NAME@", "val_probs_v3.json")
+    .replace("@TAIL@", """with open("/content/drive/MyDrive/datavidia_task3/models_v3/val_metrics_v3.json") as f:
+    print(json.dumps(json.load(f), indent=2)[:4000])"""))
+
+COLAB_CELL5 = (COLAB_CELL45_TMPL
+    .replace("@N@", "5").replace("@TITLE@", "Test Prediction & Submission")
+    .replace("@MODE@", "predict-test").replace("@EXTRA@", "[]")
+    .replace("@OUT_PATH@", "/content/drive/MyDrive/datavidia_task3/models_v3/sub_v3_task3.csv")
+    .replace("@OUT_PROBS@", "/content/drive/MyDrive/datavidia_task3/models_v3/test_probs_v3.json")
+    .replace("@OUT_NAME@", "sub_v3_task3.csv")
+    .replace("@PROBS_NAME@", "test_probs_v3.json")
+    .replace("@TAIL@", """sha = hashlib.sha256(open(os.path.join(MODELS_DIR,"sub_v3_task3.csv"),"rb").read()).hexdigest()
+print("submission sha256:", sha)
+df = pd.read_csv("/content/drive/MyDrive/datavidia_task3/models_v3/sub_v3_task3.csv")
+print(df.head()); print("rows:", len(df),
+      "| pred1!=pred2:", (df.pred_1 != df.pred_2).mean())"""))
+
+
+def _colab_cell2():
+    files = {}
+    for rel in SOURCE_FILES:
+        files[rel] = (SRC_DIR / rel).read_text(encoding="utf-8")
+    payload = json.dumps(json.dumps(files))
+    return COLAB_CELL2.replace("@PAYLOAD@", payload)
+
+
+def build_colab() -> dict:
+    return {
+        "cells": [
+            _code_cell(COLAB_CELL1),
+            _code_cell(_colab_cell2()),
+            _code_cell(COLAB_CELL3),
+            _code_cell(COLAB_CELL4),
+            _code_cell(COLAB_CELL5),
+        ],
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python", "version": "3.10"},
+            "accelerator": "GPU",
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
 
 
 def _code_cell(source: str) -> dict:
@@ -421,6 +616,9 @@ def main():
     nb_rec = build_recover()
     OUT_RECOVER_IPYNB.write_text(json.dumps(nb_rec, indent=1), encoding="utf-8")
     print(f"wrote {OUT_RECOVER_IPYNB}")
+    nb_col = build_colab()
+    OUT_COLAB_IPYNB.write_text(json.dumps(nb_col, indent=1), encoding="utf-8")
+    print(f"wrote {OUT_COLAB_IPYNB}")
 
 
 if __name__ == "__main__":

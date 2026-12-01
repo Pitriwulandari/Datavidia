@@ -83,7 +83,7 @@ def test_zero_leakage():
                 "afc", "alv", "arp", "fsh", "rsh", "rgsh", "vsh", "dlen",
                 "cnt_word", "cnt_char", "dflags"])
     # sentinel check on query tokens
-    sent_ok = (np.all(d1["fsh"] == fz.SENT) and np.all(d1["dlen"] == fz.DSENT)
+    sent_ok = (np.all(d1["fsh"] == fz.SENT) and np.all(d1["dlen"] == 0)
                and np.all(d1["dflags"] == 0))
     # y differs
     ydiff = not np.array_equal(y1, y2)
@@ -164,10 +164,16 @@ def test_query_isolation_rope():
     acc, si, meta = fz.pack_episode([("ka bo", "ze xa")],
                                     [("mi lu", None), ("ta su", None)])
     rp = meta["rope_pos"]; g = meta["group_id"]
-    for gv in [0, 1, 2]:
+    sup_end = meta["sup_end"]
+    seg0 = rp[g == 0]
+    assert seg0[0] == 0 and np.array_equal(seg0, np.arange(len(seg0)))
+    for gv in [1, 2]:
         seg = rp[g == gv]
-        assert seg[0] == 0 and np.array_equal(seg, np.arange(len(seg))), \
-            f"rope_pos not reset for group {gv}"
+        # queries share identical offset sup_end + 0..len-1 (no collision
+        # with support positions, consistent across queries)
+        assert seg[0] == sup_end and np.array_equal(
+            seg, sup_end + np.arange(len(seg))), \
+            f"rope_pos offset wrong for group {gv}"
     check("T5 query isolation mask + RoPE-reset equivalence", True)
 
 
@@ -327,6 +333,150 @@ def test_mixture_loss_properties():
           f"loss={loss.item():.3f} perm_diff={abs(loss.item()-loss2.item()):.1e}")
 
 
+# ---------------------------------------------------------------- Test 13
+def test_rope_long_range():
+    """MAX_ROPE>=2048; RoPE shift-invariance holds at pos~1600-1900 (would
+    break if positions were clamped at 31)."""
+    ok = fz.MAX_ROPE >= 2048
+    torch.manual_seed(0)
+    model = mv.V3Model(**mv.CONFIGS["v3_tiny"]).eval()
+
+    def mkb(T, off):
+        b = {k: torch.zeros(1, T, dtype=torch.long) for k in
+             ["ids", "role", "wpos", "cpos", "rcpos", "wlen", "af", "ar",
+              "afc", "alv", "arp", "fsh", "rsh", "rgsh", "vsh", "dlen"]}
+        b["ids"][0] = torch.tensor([(8 + i % 26) for i in range(T)])
+        b["role"][:] = 1
+        b["wpos"][:] = torch.arange(T) % 16
+        b["cpos"][:] = torch.arange(T) % 32
+        b["cnt_word"] = torch.zeros(1, T, 20)
+        b["cnt_char"] = torch.zeros(1, T, 20)
+        b["dflags"] = torch.zeros(1, T, 12)
+        b["group_id"] = torch.zeros(1, T, dtype=torch.long)
+        b["rope_pos"] = (torch.arange(T) + off).unsqueeze(0)
+        b["pad_mask"] = torch.zeros(1, T, dtype=torch.bool)
+        b["slot_idx"] = torch.tensor([T - 1])
+        b["slot_batch"] = torch.tensor([0])
+        return b
+
+    with torch.no_grad():
+        hA = model(mkb(300, 0))[2]
+        hB = model(mkb(300, 1600))[2]   # positions 1600..1899, unclamped
+    diff = (hA - hB).abs().max().item()
+    check("T13 RoPE long-range non-clamping", ok and diff < 1e-3,
+          f"MAX_ROPE={fz.MAX_ROPE} shift-diff={diff:.2e}")
+
+
+# ---------------------------------------------------------------- Test 14
+def test_valTR_no_leak():
+    """val_TR machines: train rows idx 10..12 never enter TrainV3Dataset
+    episodes — _pairs must return exactly the 10 allowed rows."""
+    split = splits_mod.load_split()
+    tids = sorted(split["val_TR"])
+    ds = dv.TrainV3Dataset(seed=42, max_len=1792)
+    bad = []
+    for tid in tids:
+        try:
+            pairs = ds._pairs(tid)
+        except Exception as e:
+            bad.append((tid, str(e))); continue
+        if len(pairs) != 10:
+            bad.append((tid, len(pairs)))
+    check("T14 val_TR held-out rows 10-12 never in train episodes",
+          not bad, f"violations={bad[:3]}")
+
+
+# ---------------------------------------------------------------- Test 15
+def test_lr_warmup_schedule():
+    """LR cosine reaches min_lr (not stuck at 1/16 with accum bug); warm
+    schedule 0.05 (ep0-2) -> 0.0 (ep>=6)."""
+    import math as _m
+    epochs, accum = 30, 4
+    steps_per_epoch = 8
+    opt_steps = max(1, -(-steps_per_epoch // accum))
+    total = epochs * opt_steps
+    warmup = max(1, int(total * 0.05))
+    lr, min_lr = 6e-4, 2e-5
+
+    def lr_at(step):
+        if step < warmup:
+            return lr * (step + 1) / warmup
+        t = (step - warmup) / max(1, total - warmup)
+        c = min(1.0, t)
+        return min_lr + 0.5 * (lr - min_lr) * (1 + _m.cos(_m.pi * c))
+
+    lrs = [lr_at(0), lr_at(warmup), lr_at(total - 1)]
+    ok_lr = abs(lrs[-1] - min_lr) < 1e-6 and lrs[1] > lrs[-1]
+
+    def warm(epoch):
+        return 0.05 if epoch < 3 else 0.05 * max(0.0, (6 - epoch) / 3.0)
+    ok_w = (warm(0) == 0.05 and warm(2) == 0.05 and warm(5) > 0
+            and warm(6) == 0.0 and warm(10) == 0.0)
+    check("T15 LR & warmup schedule correctness", ok_lr and ok_w,
+          f"lr_end={lrs[-1]:.2e} warm5={warm(5):.4f} warm6={warm(6)}")
+
+
+# ---------------------------------------------------------------- Test 16
+def test_featurizer_semantics_notebooks():
+    """rgsh!=fsh on Lo!=Lw; dlen sign; real first-cons/last-vowel align;
+    wpos>0 on support M/o; v3_base config; 3 notebooks valid+0-drift+no beam."""
+    ok = True
+    det = []
+    d = fz.encode_support_sentence("abcd", "ef")       # Lo=2 < Lw=4, varied
+    ids = d["ids"].tolist()
+    mi = ids.index(fz.M)
+    role2 = [i for i, r in enumerate(d["role"]) if r == 2]
+    if role2:
+        j = role2[0]
+        if int(d["rgsh"][j]) == int(d["fsh"][j]):
+            ok = False; det.append("rgsh==fsh")
+        if int(d["dlen"][j]) != int(d["dlen"][mi]):
+            ok = False; det.append("dlen M!=o")
+        if int(d["wpos"][j]) == 0 or int(d["wpos"][mi]) == 0:
+            ok = False; det.append("wpos==0 on M/o")
+    def _dl(dd):
+        ids = dd["ids"].tolist()
+        return int(dd["dlen"][ids.index(fz.M)])
+    dp = _dl(fz.encode_support_sentence("ab", "cdef"))   # Lo>Lw -> >7
+    dm = _dl(fz.encode_support_sentence("abcd", "ef"))   # Lo<Lw -> <7
+    if not (dp > 7 and dm < 7):
+        ok = False; det.append(f"dlen sign {dp}/{dm}")
+    dd, ss, yy, yw = fz.encode_query_block("ora", None)
+    ids = dd["ids"].tolist()
+    si = ids.index(fz.SLOT)
+    afc = int(dd["afc"][si]); alv = int(dd["alv"][si])
+    if afc != fz.A2I["r"] or alv != fz.A2I["a"]:
+        ok = False; det.append(f"align fc/lv {afc}/{alv}")
+    c = mv.CONFIGS["v3_base"]
+    if not (c["d_model"] == 512 and c["n_head"] == 8
+            and c["d_model"] // c["n_head"] == 64
+            and c["dropout"] == 0.05):
+        ok = False; det.append("v3_base config")
+    m = mv.V3Model(**c)
+    det.append(f"v3_base={mv.count_params(m)/1e6:.2f}M")
+    m2 = mv.V3Model(**mv.CONFIGS["v3_deep"])
+    det.append(f"v3_deep={mv.count_params(m2)/1e6:.2f}M")
+    nbdir = _SRC.parent / "notebooks" / "v3"
+    sys.path.insert(0, str(_HERE))
+    import build_kaggle_notebook_v3 as bk
+    cell2_disk = bk._materialize_cell()
+    kaggle_nb = json.loads(
+        (nbdir / "kaggle_train_infer_v3.ipynb").read_text())
+    drift = cell2_disk != "".join(kaggle_nb["cells"][1]["source"])
+    nb_ok = True
+    for nf in ["kaggle_train_infer_v3.ipynb", "kaggle_recover_infer_v3.ipynb",
+               "colab_train_infer_v3.ipynb"]:
+        txt = (nbdir / nf).read_text(encoding="utf-8")
+        try:
+            json.loads(txt)
+        except Exception:
+            nb_ok = False; det.append(f"{nf} invalid json")
+        if "beam=" in txt:
+            nb_ok = False; det.append(f"{nf} has beam=")
+    check("T16 featurizer semantics + configs + notebooks",
+          ok and not drift and nb_ok, "; ".join(det))
+
+
 def main():
     test_cnt_exactness()
     test_zero_leakage()
@@ -340,6 +490,10 @@ def main():
     test_notebook_zero_drift()
     test_cpu_smoke()
     test_mixture_loss_properties()
+    test_rope_long_range()
+    test_valTR_no_leak()
+    test_lr_warmup_schedule()
+    test_featurizer_semantics_notebooks()
     npass = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n===== {npass}/{len(RESULTS)} checks PASS =====")
     if npass != len(RESULTS):

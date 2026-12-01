@@ -76,6 +76,8 @@ def main():
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--wd", type=float, default=0.08)
     p.add_argument("--clip", type=float, default=1.0)
+    p.add_argument("--min-lr", type=float, default=2e-5)
+    p.add_argument("--grad-checkpoint", action="store_true")
     p.add_argument("--warmup", type=int, default=500)
     p.add_argument("--label-smooth", type=float, default=0.01)
     p.add_argument("--mix-warmup-epochs", type=int, default=3)
@@ -100,6 +102,8 @@ def main():
     rank = dist.get_rank() if ddp else 0
     world = dist.get_world_size() if ddp else 1
     device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.cuda.set_device(rank)
     torch.manual_seed(args.seed + rank)
     random.seed(args.seed + rank)
     np.random.seed(args.seed + rank)
@@ -107,6 +111,8 @@ def main():
     cfg = dict(CONFIGS[args.config])
     if args.dropout is not None:
         cfg["dropout"] = args.dropout
+    if args.grad_checkpoint:
+        cfg["grad_checkpoint"] = True
     model = V3Model(**cfg)
     if ddp:
         model = model.to(device)
@@ -134,17 +140,20 @@ def main():
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr,
                             weight_decay=args.wd, betas=(0.9, 0.95),
-                            fused=(device.type == "cuda"))
+                            fused=(device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 7))
     epochs = args.smoke_epochs if args.smoke_test else args.epochs
     steps_per_epoch = len(sampler)
-    total_steps = max(1, epochs * steps_per_epoch * args.accum)
-    warmup = min(args.warmup, total_steps // 10)
+    opt_steps_per_epoch = max(1, math.ceil(steps_per_epoch / args.accum))
+    total_steps = max(1, epochs * opt_steps_per_epoch)
+    warmup = max(1, int(total_steps * 0.05))
 
     def lr_at(step):
         if step < warmup:
             return args.lr * (step + 1) / warmup
         t = (step - warmup) / max(1, total_steps - warmup)
-        return args.lr * 0.5 * (1 + math.cos(math.pi * min(1.0, t)))
+        c = min(1.0, t)
+        return args.min_lr + 0.5 * (args.lr - args.min_lr) * (
+            1 + math.cos(math.pi * c))
 
     start_epoch, global_step, best = 0, 0, -1.0
     if args.resume and Path(args.resume).exists():
@@ -181,7 +190,7 @@ def main():
         opt.zero_grad(set_to_none=True)
         for bi, batch in enumerate(loader):
             batch = _move(batch, device)
-            warm = min(1.0, epoch / max(1, args.mix_warmup_epochs))
+            warm = 0.05 if epoch < 3 else 0.05 * max(0.0, (6 - epoch) / 3.0)
             with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 logits, mix, _ = model(batch)
                 loss, aux = v3_loss(logits, mix, batch["y"], batch["yw"],
@@ -238,10 +247,15 @@ def main():
                                out_prefix=str(out_dir / "val_smoke"))
                 print(f"[smoke] val={rep.get('composite')}", flush=True)
                 model.train()
-            # time budget
-            if (time.time() - t_start) > args.max_train_hours * 3600:
-                print("[time-budget] reached — stopping", flush=True)
-                break
+        # time budget — ALL ranks participate (broadcast, no DDP deadlock)
+        stop_flag = torch.zeros(1, dtype=torch.long, device=device)
+        if _is_main() and (time.time() - t_start) > args.max_train_hours * 3600:
+            print("[time-budget] reached — stopping", flush=True)
+            stop_flag.fill_(1)
+        if ddp:
+            dist.broadcast(stop_flag, src=0)
+        if stop_flag.item() == 1:
+            break
         if ddp:
             dist.barrier()
     if _is_main():

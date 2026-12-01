@@ -31,7 +31,7 @@ def _pairs_by_tid():
     return _PB
 
 
-def _truncate(pair, rng, prob=0.35, min_keep=3):
+def _truncate(pair, rng, prob=0.35, min_keep=1):
     """FAQ#13 real prefix truncation words[:k] on both input & output."""
     if rng.random() > prob:
         return pair
@@ -39,31 +39,68 @@ def _truncate(pair, rng, prob=0.35, min_keep=3):
     if len(iw) <= min_keep:
         return pair
     k = rng.randint(min_keep, len(iw))
-    return " ".join(iw[:k]), " ".join(ow[:k]) if len(ow) >= k else pair[1]
+    ow_t = ow[:k] if len(ow) >= k else ow
+    return " ".join(iw[:k]), " ".join(ow_t)
 
 
-def make_episode(pairs, rng, mode):
-    """mode: (n_sup, n_q). Returns (support_rows, query_rows)."""
-    idx = list(range(len(pairs)))
+def _prefix_variant(pair, rng):
+    """FAQ#13: strict word-prefix variant (k>=1) of a non-support pair."""
+    iw = pair[0].split(" "); ow = pair[1].split(" ")
+    if len(iw) <= 1:
+        return None
+    k = rng.randint(1, len(iw) - 1) if len(iw) > 2 else 1
+    ow_t = ow[:k] if len(ow) >= k else ow
+    return (" ".join(iw[:k]), " ".join(ow_t))
+
+
+def make_episode(pairs, rng):
+    """Compose support + up to Q=8 unique queries. NEVER truncates support."""
+    n = len(pairs)
+    idx = list(range(n))
     rng.shuffle(idx)
-    n_sup, n_q = mode
-    n_sup = min(n_sup, len(idx) - 1)
-    n_q = min(n_q, len(idx) - n_sup, 8)
-    sup_idx = sorted(idx[:n_sup])
-    q_idx = sorted(idx[n_sup:n_sup + n_q])
-    rng.shuffle(sup_idx)                     # FAQ#7 support order shuffle
-    sup = [_truncate(pairs[i], rng) for i in sup_idx]
-    qry = [(pairs[i][0], pairs[i][1]) for i in q_idx]
-    return sup, qry
+    if n == 13:
+        r = rng.random()
+        if r < 0.60:                       # T-like: 6 support from first 8
+            pool = list(range(8))
+            rng.shuffle(pool)
+            sup_idx = sorted(pool[:6])
+        elif r < 0.85:                     # mid: 8..11 support from all 13
+            k_sup = rng.choice([8, 9, 10, 11])
+            sup_idx = sorted(idx[:k_sup])
+        else:                              # few: 4..5 support from first 8
+            pool = list(range(8))
+            rng.shuffle(pool)
+            sup_idx = sorted(pool[:rng.choice([4, 5])])
+    else:                                  # n == 10 (val_TR machines)
+        sup_idx = sorted(idx[:rng.choice([5, 6, 7])])
+    sup_set = set(sup_idx)
+    non_sup = [i for i in idx if i not in sup_set]
+    sup = [pairs[i] for i in sup_idx]
+    rng.shuffle(sup)                       # FAQ#7 support order shuffle
+    seen = set()
+    qry = []
+    for i in non_sup:                      # all non-support full pairs first
+        if len(qry) >= 8:
+            break
+        key = pairs[i]
+        if key not in seen:
+            seen.add(key); qry.append(key)
+    tries = 0                              # then FAQ#13 prefix variants
+    while len(qry) < 8 and tries < 60 and non_sup:
+        tries += 1
+        v = _prefix_variant(pairs[rng.choice(non_sup)], rng)
+        if v is None or v in seen:
+            continue
+        if any(v[0] == s[0] for s in sup):
+            continue
+        seen.add(v); qry.append(v)
+    return sup, qry[:8]
 
 
 class Task3V3Dataset(Dataset):
-    """Episodes over train_full machines. 60/25/15 support composition."""
+    """Episodes over train_full machines (val_TR-safe via index filter)."""
 
-    MODES = [(10, 3), (6, 5), (7, 6)]       # weights .60/.25/.15
-    MODE_W = [0.60, 0.25, 0.15]
-
-    def __init__(self, split_name="train_full", seed=42, max_len=1664,
+    def __init__(self, split_name="train_full", seed=42, max_len=1792,
                  smoke_machines=None):
         self.split = load_split()
         self.pairs_by_tid = _pairs_by_tid()
@@ -84,7 +121,16 @@ class Task3V3Dataset(Dataset):
         return len(self.machines)
 
     def _pairs(self, tid):
-        return self.pairs_by_tid[tid]
+        idxs = self.split["train_full"][tid]
+        allp = self.pairs_by_tid[tid]
+        return [allp[i] for i in idxs]
+
+    def est_len(self, idx):
+        """Estimated episode token length (chars proxy) for bucketing."""
+        tid = self.machines[idx]
+        pairs = self._pairs(tid)
+        chars = sum(len(a) + len(b) for a, b in pairs)
+        return int(chars / 3.2)
 
     def __getitem__(self, idx):
         rng = random.Random(self.seed * 1000003 + idx * 7919 + self.epoch)
@@ -92,16 +138,10 @@ class Task3V3Dataset(Dataset):
         pairs = self._pairs(tid)
         if self.split_name_is_val():
             sup_idx, q_idx = self._val_indices(tid)
-            sup = [_truncate(pairs[i], rng) for i in sup_idx]
+            sup = [pairs[i] for i in sup_idx]          # support NEVER truncated
             qry = [(pairs[i][0], pairs[i][1]) for i in q_idx]
         else:
-            r = rng.random()
-            cum = 0.0; mode = self.MODES[-1]
-            for m, w in zip(self.MODES, self.MODE_W):
-                cum += w
-                if r < cum:
-                    mode = m; break
-            sup, qry = make_episode(pairs, rng, mode)
+            sup, qry = make_episode(pairs, rng)
         return self._pack(sup, qry, tid, idx)
 
     def split_name_is_val(self):
@@ -111,9 +151,16 @@ class Task3V3Dataset(Dataset):
         raise NotImplementedError
 
     def _pack(self, sup, qry, tid, idx):
+        # pack support once; add queries from the front, drop from the END
+        # if token budget exceeded — support tokens are NEVER cut.
+        while len(qry) > 3:
+            acc, slot_infos, meta = pack_episode(sup, qry)
+            d = acc.finalize(self.max_len)
+            if slot_infos and slot_infos[-1][0] + 22 <= d["valid_len"]:
+                break
+            qry = qry[:-1]
         acc, slot_infos, meta = pack_episode(sup, qry)
         d = acc.finalize(self.max_len)
-        # truncate slot_infos beyond max_len
         slot_infos = [(s, y, yw) for s, y, yw in slot_infos if s + 22 <= d["valid_len"]]
         item = {"tid": tid, "midx": idx, "valid_len": d["valid_len"],
                 "group_id": meta["group_id"][:d["valid_len"]],
@@ -141,14 +188,17 @@ class ValT3Dataset(Task3V3Dataset):
         self._is_val = True
         self.n_perms = n_perms
 
+    def _pairs(self, tid):
+        # val machines need ALL rows (absolute indices 0..12); val_T tids are
+        # not in train_full at all, val_TR queries are idx 10..12.
+        return self.pairs_by_tid[tid]
+
     def _val_indices(self, tid):
         if "val_T" in self.split and tid in self.split["val_T"]:
             info = self.split["val_T"][tid]
             return info["support"], info["query"][:5]
         info = self.split["val_TR"][tid]
-        ctx = info["context"]
-        k = min(len(ctx), 7)
-        return ctx[:k], info["query"]
+        return list(info["context"]), list(info["query"])
 
     def __getitem__(self, idx):
         # deterministic: optionally permute support order (TTA handled in infer)
@@ -158,7 +208,7 @@ class ValT3Dataset(Task3V3Dataset):
         sup_idx, q_idx = self._val_indices(tid)
         sup_idx = list(sup_idx)
         rng.shuffle(sup_idx)
-        sup = [_truncate(pairs[i], rng, prob=0.0) for i in sup_idx]
+        sup = [pairs[i] for i in sup_idx]          # support NEVER truncated
         qry = [(pairs[i][0], pairs[i][1]) for i in q_idx]
         return self._pack(sup, qry, tid, idx)
 
@@ -234,13 +284,19 @@ class BucketBatchSampler:
         idx = list(range(len(self.ds)))
         rng = random.Random(self.seed + self.epoch)
         rng.shuffle(idx)
-        out = []
-        for i in range(0, len(idx), self.bs):
-            b = idx[i:i + self.bs]
-            if self.drop_last and len(b) < self.bs:
-                continue
-            out.append(b)
-        return out
+        mega = self.bs * 32
+        batches = []
+        for i in range(0, len(idx), mega):
+            chunk = idx[i:i + mega]
+            chunk.sort(key=lambda j: self.ds.est_len(j))
+            for t in range(0, len(chunk), self.bs):
+                b = chunk[t:t + self.bs]
+                if self.drop_last and len(b) < self.bs:
+                    continue
+                batches.append(b)
+        rng2 = random.Random(self.seed + 991 + self.epoch)
+        rng2.shuffle(batches)
+        return batches
 
     def __iter__(self):
         batches = self._batches()

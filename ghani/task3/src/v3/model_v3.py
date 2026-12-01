@@ -84,16 +84,17 @@ class Attn(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, d, n_head, ffn_mult=8 / 3):
+    def __init__(self, d, n_head, ffn_mult=8 / 3, dropout=0.0):
         super().__init__()
         self.n1 = RMSNorm(d)
         self.attn = Attn(d, n_head)
         self.n2 = RMSNorm(d)
         self.ffn = SwiGLU(d, ffn_mult)
+        self.drop = nn.Dropout(dropout)
 
     def forward(self, x, cos, sin, pos, mask):
-        x = x + self.attn(self.n1(x), cos, sin, pos, mask)
-        return x + self.ffn(self.n2(x))
+        x = x + self.drop(self.attn(self.n1(x), cos, sin, pos, mask))
+        return x + self.drop(self.ffn(self.n2(x)))
 
 
 def _block_mask(group_id, pad_mask):
@@ -142,12 +143,13 @@ class ModularCountEncoder(nn.Module):
 class SlotHead(nn.Module):
     """slot hidden [N,22,d] x K hyps -> 2 light blocks -> char logits + mix."""
 
-    def __init__(self, d, n_head, K=4, n_blocks=2):
+    def __init__(self, d, n_head, K=4, n_blocks=2, dropout=0.0):
         super().__init__()
         self.K = K
         self.hyp = nn.Parameter(torch.randn(K, d) * 0.02)
-        self.blocks = nn.ModuleList([Block(d, n_head) for _ in range(n_blocks)])
-        self.n1 = RMSNorm(d)
+        self.blocks = nn.ModuleList(
+            [Block(d, n_head, dropout=dropout) for _ in range(n_blocks)])
+        self.norm_out = RMSNorm(d)
         self.char_head = nn.Linear(d, OUT_VOCAB, bias=False)
         self.mix_head = nn.Linear(d, 1, bias=False)
 
@@ -159,8 +161,8 @@ class SlotHead(nn.Module):
         pos = torch.arange(L, device=x.device).expand(N * self.K, L)
         mask = torch.ones(N * self.K, 1, L, L, dtype=torch.bool, device=x.device)
         for b in self.blocks:
-            x = b(self.n1(x), cos, sin, pos, mask)
-        x = self.n1(x).reshape(N, self.K, L, D)
+            x = b(x, cos, sin, pos, mask)
+        x = self.norm_out(x).reshape(N, self.K, L, D)
         logits = self.char_head(x)                              # [N,K,22,27]
         pooled = x.mean(2)                                      # [N,K,d]
         mix = self.mix_head(pooled).squeeze(-1)                   # [N,K]
@@ -169,8 +171,10 @@ class SlotHead(nn.Module):
 
 class V3Model(nn.Module):
     def __init__(self, d_model=512, n_head=8, n_layers=8, K=4,
-                 head_blocks=2, dropout=0.0):
+                 head_blocks=2, dropout=0.0, grad_checkpoint=False):
         super().__init__()
+        assert MAX_ROPE >= 2048, "MAX_ROPE must be >= 2048"
+        self.grad_checkpoint = grad_checkpoint
         self.d = d_model
         self.K = K
         self.drop = nn.Dropout(dropout)
@@ -194,9 +198,11 @@ class V3Model(nn.Module):
         self.count_enc = ModularCountEncoder(d_model)
         self.input_norm = RMSNorm(d_model)
         self.blocks = nn.ModuleList(
-            [Block(d_model, n_head) for _ in range(n_layers)])
+            [Block(d_model, n_head, dropout=dropout)
+             for _ in range(n_layers)])
         self.head_norm = RMSNorm(d_model)
-        self.slot_head = SlotHead(d_model, n_head, K=K, n_blocks=head_blocks)
+        self.slot_head = SlotHead(d_model, n_head, K=K,
+                                n_blocks=head_blocks, dropout=dropout)
         self.register_buffer("phon_lut", PHON_LUT, persistent=False)
         self._rope = {}
 
@@ -232,7 +238,11 @@ class V3Model(nn.Module):
         pos = batch["rope_pos"].clamp(0, MAX_ROPE - 1)
         mask = _block_mask(batch["group_id"], batch["pad_mask"])
         for blk in self.blocks:
-            x = blk(x, cos, sin, pos, mask)
+            if self.training and self.grad_checkpoint:
+                x = torch.utils.checkpoint.checkpoint(
+                    blk, x, cos, sin, pos, mask, use_reentrant=False)
+            else:
+                x = blk(x, cos, sin, pos, mask)
         h = self.head_norm(x)                                    # [B,T,d]
         B, T, D = h.shape
         si = batch["slot_idx"]                                   # [N]
@@ -252,22 +262,23 @@ def v3_loss(char_logits, mix_logits, y, yw, eps=0.01, warmup=0.0):
     yw [N,22] weights (1.0 letters+first EOS, 0.25 rest).
     Returns (loss, aux_dict)."""
     N, K, L, V = char_logits.shape
-    logp = F.log_softmax(char_logits.float(), -1)               # [N,K,22,27]
-    y_oh = F.one_hot(y.clamp(0, V - 1), V).float()              # [N,22,27]
-    # label smoothing: q = (1-eps)*p + eps/V
-    # log q(y) = log((1-eps)*exp(logp) + eps/V)
-    q = torch.log((1 - eps) * logp.exp() + eps / V)             # [N,K,22,27]
-    token_ll = (q * y_oh.unsqueeze(1)).sum(-1)                  # [N,K,22]
-    denom = yw.sum(-1, keepdim=True).clamp(min=1e-6)          # [N,1]
-    seq_ll = (token_ll * yw.unsqueeze(1)).sum(-1) / denom     # [N,K]
-    log_pi = F.log_softmax(mix_logits.float(), -1)              # [N,K]
-    mix_ll = torch.logsumexp(log_pi + seq_ll, -1)               # [N]
-    loss = -mix_ll.mean()
-    # anti-collapse warmup: reward hypothesis usage entropy early on
+    logp = F.log_softmax(char_logits.float(), -1)                     # [N,K,22,27]
+    tgt_lp = logp.gather(-1, y[:, None, :, None].clamp(0, V - 1)
+                        .expand(-1, K, -1, 1)).squeeze(-1)           # [N,K,22]
+    raw_seq_ll = (tgt_lp * yw[:, None, :]).sum(-1)                    # [N,K]
+    denom = yw.sum(-1).clamp_min(1.0)                                 # [N]
+    log_pi = F.log_softmax(mix_logits.float(), -1)                    # [N,K]
+    L_mix = (-torch.logsumexp(log_pi + raw_seq_ll, dim=-1)
+             / denom).mean()
+    k_star = (log_pi + raw_seq_ll).argmax(dim=-1).detach()            # [N]
+    win_lp = logp[torch.arange(N, device=y.device), k_star]           # [N,22,27]
+    L_smooth = ((-win_lp.mean(-1) * yw).sum(-1) / denom).mean()
+    L_warm = (-raw_seq_ll.mean(-1) / denom).mean()
+    loss = (1.0 - eps) * L_mix + eps * L_smooth + warmup * L_warm
     pi = mix_logits.float().softmax(-1)
     ent = -(pi * pi.clamp_min(1e-9).log()).sum(-1).mean()
-    loss = loss - warmup * ent
-    return loss, {"mix_entropy": ent.detach(), "seq_ll": seq_ll.detach().mean()}
+    return loss, {"mix_entropy": ent.detach(),
+                  "seq_ll": (raw_seq_ll / denom[:, None]).mean().detach()}
 
 
 def count_params(model):
@@ -275,7 +286,10 @@ def count_params(model):
 
 
 CONFIGS = {
-    "v3_tiny": dict(d_model=128, n_head=4, n_layers=2, K=4, head_blocks=1),
-    "v3_base": dict(d_model=560, n_head=8, n_layers=10, K=4, head_blocks=2,
-                    dropout=0.0),   # 45.23M params
+    "v3_tiny": dict(d_model=64, n_head=4, n_layers=2, K=4, head_blocks=1,
+                    dropout=0.0),
+    "v3_base": dict(d_model=512, n_head=8, n_layers=12, K=4, head_blocks=2,
+                    dropout=0.05),
+    "v3_deep": dict(d_model=512, n_head=8, n_layers=14, K=4, head_blocks=2,
+                    dropout=0.06),
 }

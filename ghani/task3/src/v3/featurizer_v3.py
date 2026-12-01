@@ -8,7 +8,7 @@ import numpy as np
 
 VOCAB_SIZE, OUT_VOCAB, EOS_ID, MAX_OUT_SLOTS = 34, 27, 26, 22
 N_CLASSES, N_SHIFT, N_VSHIFT, N_DLEN, N_REL, N_DIFF, N_PHON = 20, 27, 6, 21, 25, 12, 17
-MAX_WLEN, MAX_WPOS, MAX_CPOS, MAX_RCPOS, MAX_ROPE = 23, 16, 32, 16, 32
+MAX_WLEN, MAX_WPOS, MAX_CPOS, MAX_RCPOS, MAX_ROPE = 23, 16, 32, 16, 2048
 PAD, BOS, S, W, M, E, Q, SLOT = 0, 1, 2, 3, 4, 5, 6, 7
 SENT = N_SHIFT - 1   # shift sentinel 26
 VSENT = N_VSHIFT - 1 # vowel-shift sentinel 5
@@ -52,38 +52,76 @@ def _vshift(a, b):
         return ("aeiou".index(b) - "aeiou".index(a)) % 5
     return VSENT
 
+def _first_cons(w):
+    return next((c for c in w if c not in "aeiou"), "")
+
+
+def _last_vowel(w):
+    return next((c for c in reversed(w) if c in "aeiou"), "")
+
+
 def _align(w, j):
     L = len(w)
     af = char_id(w[j]) if j < L else PAD
     ar = char_id(w[L - 1 - j]) if 0 <= L - 1 - j < L else PAD
-    afc = char_id(w[0]) if L else PAD
-    alv = char_id(w[-1]) if L else PAD
-    return af, ar, afc, alv, min(j + 1, N_REL - 1)
+    fc = _first_cons(w)
+    lv = _last_vowel(w)
+    afc = char_id(fc) if fc else PAD
+    alv = char_id(lv) if lv else PAD
+    arp = max(-10, min(13, j - L)) + 11      # 1..24; 0 reserved non-output
+    return af, ar, afc, alv, arp
+
+def _prefix_counts(w):
+    """[L+1,20] cumulative class counts; row n = count of first n chars."""
+    L = len(w)
+    pref = np.zeros((L + 1, N_CLASSES), np.int64)
+    for i, ch in enumerate(w):
+        pref[i + 1] = pref[i] + VEC[char_id(ch)]
+    return pref
+
 
 def _cnt_prefix(w, n):
-    """class-count vector of first n chars of w."""
-    v = np.zeros(N_CLASSES, np.int64)
-    for ch in w[:n]:
-        v += VEC[char_id(ch)]
-    return v
+    return _prefix_counts(w)[min(n, len(w))]
 
-def _diff_flags(w, o):
+def _diff_flags(w, o, j):
+    """12 per-position flags for support output char o[j] vs input word w."""
     Lw, Lo = len(w), len(o)
     f = np.zeros(N_DIFF, np.float32)
-    if Lo == 0:
-        return f
-    f[0] = float(Lo == Lw); f[1] = float(Lo > Lw); f[2] = float(Lo < Lw)
-    f[3] = float(Lo % 2 == 0)
-    f[4] = float(Lo > 1 and all(o[t] == o[Lo - 1 - t] for t in range(Lo)))
-    vp = lambda s: "".join("V" if c in "aeiou" else "C" for c in s)
-    f[5] = float(vp(o) == vp(w))
-    f[6] = float(o[:min(Lo, Lw)] == w[:min(Lo, Lw)])
-    f[7] = float({c for c in o if c in "aeiou"} == {c for c in w if c in "aeiou"})
-    f[8] = float(any(o[t] == o[t - 1] for t in range(1, Lo)))
-    f[9] = float(o[-1] in "aeiou")
-    f[10] = float(Lw > 0 and o[0] == w[0])
-    f[11] = float(Lw > 0 and o[-1] == w[-1])
+    oj = o[j] if j < Lo else ""
+    delta = Lo - Lw
+    f[0] = float(j < Lw and oj == w[j])                        # eq_fwd
+    f[1] = float(0 <= Lw - 1 - j < Lw and oj == w[Lw - 1 - j])  # eq_rev
+    f[2] = float(0 <= j - delta < Lw and oj == w[j - delta])    # eq_rgt
+    f[3] = float(Lo > 0 and oj == o[Lo - 1 - j])                # eq_pal_char
+    f[4] = float(oj in "aeiou")                                 # is_o_vowel
+    f[5] = float(j < Lw and ((oj in "aeiou") == (w[j] in "aeiou")))
+    f[6] = float(j >= Lw)                                       # is_suffix_pos
+    fc = _first_cons(w)
+    f[7] = float(bool(fc) and oj == fc)                         # eq_first_c
+    lv = _last_vowel(w)
+    f[8] = float(bool(lv) and oj == lv)                         # eq_last_v
+    f[9] = float(Lw > 0 and oj == w[0])                         # eq_first_char
+    f[10] = float(Lw > 0 and oj == w[-1])                       # eq_last_char
+    f[11] = float(Lo > 1 and all(o[t] == o[Lo - 1 - t]
+                                for t in range(Lo)))            # word_is_pal
     return f
+
+
+def _m_flags(w, o):
+    """dflags vector on support <M>: [eq_exact_copy, eq_exact_rev,
+    Lo<Lw, Lo>Lw, 0..., word_is_pal]."""
+    Lw, Lo = len(w), len(o)
+    f = np.zeros(N_DIFF, np.float32)
+    f[0] = float(o == w)
+    f[1] = float(o == w[::-1])
+    f[2] = float(Lo < Lw)
+    f[3] = float(Lo > Lw)
+    f[11] = float(Lo > 1 and o == o[::-1])
+    return f
+
+
+def _dlen_signed(Lo, Lw):
+    return max(-6, min(13, Lo - Lw)) + 7     # 1..20; 0 = sentinel N/A
 
 # ---------------- sequence accumulator ----------------
 class _Acc:
@@ -101,7 +139,7 @@ class _Acc:
 
     def push(self, tok, role, wpos=0, cpos=0, rcpos=0, wlen=0,
              cw=None, cc=None, af=PAD, ar=PAD, afc=PAD, alv=PAD,
-             arp=0, fsh=SENT, rsh=SENT, rgsh=SENT, vsh=VSENT, dlen=DSENT,
+             arp=0, fsh=SENT, rsh=SENT, rgsh=SENT, vsh=VSENT, dlen=0,
              df=None):
         self.ids.append(tok); self.role.append(role); self.wpos.append(wpos)
         self.cpos.append(cpos); self.rcpos.append(rcpos); self.wlen.append(wlen)
@@ -139,24 +177,28 @@ class _Acc:
     def out_chars(self, w, o, k):
         """Support output: [M] then o_0..o_{Lo-1} chars (role 2)."""
         Lw, Lo = len(w), len(o)
+        wp = min(k + 1, MAX_WPOS - 1)
         wi = self._last_W()
         cw = self.cnt_word[wi].copy()          # counts before word k (incl space)
-        base = cw + _cnt_prefix(w, Lw)         # + all letters of w_k
-        self.push(M, 0, 0, 0, 0, min(Lw, MAX_WLEN - 1), cw=cw, cc=base)
+        pref = _prefix_counts(w)               # O(L) once
+        base = cw + pref[Lw]                   # + all letters of w_k
+        dl = _dlen_signed(Lo, Lw)
+        self.push(M, 0, wp, 0, 0, min(Lw, MAX_WLEN - 1),
+                  cw=cw, cc=base, dlen=dl, df=_m_flags(w, o))
+        delta = Lo - Lw
         for j, oc in enumerate(o):
             tid = char_id(oc)
-            npre = min(j, Lw)
-            cc = cw + _cnt_prefix(w, npre)
+            cc = cw + pref[min(j, Lw)]
             aw = w[j] if j < Lw else ""
             arw = w[Lw - 1 - j] if 0 <= Lw - 1 - j < Lw else ""
+            rw = w[j - delta] if 0 <= j - delta < Lw else ""
             af, arv, afc, alv, arp = _align(w, j)
-            self.push(tid, 2, 0, min(j + 1, MAX_CPOS - 1),
+            self.push(tid, 2, wp, min(j + 1, MAX_CPOS - 1),
                       min(Lo - j, MAX_RCPOS - 1), min(Lw, MAX_WLEN - 1),
                       cw=cw, cc=cc, af=af, ar=arv, afc=afc, alv=alv, arp=arp,
                       fsh=_shift(aw, oc), rsh=_shift(arw, oc),
-                      rgsh=_shift(aw, oc), vsh=_vshift(aw, oc),
-                      dlen=min(abs(Lo - Lw), DSENT),
-                      df=_diff_flags(w, o))
+                      rgsh=_shift(rw, oc), vsh=_vshift(aw, oc),
+                      dlen=dl, df=_diff_flags(w, o, j))
         self.cnt = base                          # output chars don't count
 
     def _last_W(self):
@@ -186,7 +228,9 @@ def encode_support_sentence(inp, outp, max_len=4096):
         if o:
             a.out_chars(w, o, k)
         else:
-            a.push(M, 0, 0, 0, 0, min(len(w), MAX_WLEN - 1), cw=a.cnt.copy(), cc=a.cnt.copy())
+            a.push(M, 0, min(k + 1, MAX_WPOS - 1), 0, 0,
+                   min(len(w), MAX_WLEN - 1), cw=a.cnt.copy(), cc=a.cnt.copy(),
+                   dlen=_dlen_signed(0, len(w)), df=_m_flags(w, ""))
     a.ctrl(E)
     return a.finalize(max_len)
 
@@ -206,7 +250,7 @@ def encode_query_block(inp, target_out=None, max_len=4096):
     # cnt_word of last word = counts before it (incl preceding space)
     cw = np.zeros(N_CLASSES, np.int64)
     for k in range(M_ - 1):
-        cw += _cnt_prefix(iw[k], len(iw[k]))
+        cw += _prefix_counts(iw[k])[-1]
         cw[0] += 1; cw[1] += 1
     slot_start = len(a.ids)
     y = np.full(MAX_OUT_SLOTS, EOS_ID, np.int64)
@@ -225,8 +269,9 @@ def encode_query_block(inp, target_out=None, max_len=4096):
         for j in range(L + 1, MAX_OUT_SLOTS):
             yw[j] = 0.25
     Lw = len(last_w)
+    pref_last = _prefix_counts(last_w)
     for j in range(MAX_OUT_SLOTS):
-        cc = cw + _cnt_prefix(last_w, min(j, Lw))
+        cc = cw + pref_last[min(j, Lw)]
         af, arv, afc, alv, arp = _align(last_w, j)
         a.push(SLOT, 5, min(M_, MAX_WPOS - 1), min(j + 1, MAX_CPOS - 1), 0,
                min(Lw, MAX_WLEN - 1), cw=cw, cc=cc, af=af, ar=arv,
@@ -241,8 +286,7 @@ def pack_episode(support_rows, queries, max_len=1664):
     a = _Acc(); a.ctrl(BOS)
     for inp, outp in support_rows:
         d = encode_support_sentence(inp, outp, max_len=10 ** 9)
-        _append(a, d)
-        a.ctrl(E)                       # sentence separator
+        _append(a, d)                   # encode_support_sentence already ends <E>
     sup_end = len(a.ids)                # group 0 = [0, sup_end)
     slot_infos = []
     q_ends = []
@@ -258,7 +302,10 @@ def pack_episode(support_rows, queries, max_len=1664):
     start = 0
     for gi, end in enumerate([sup_end] + q_ends):
         group_id[start:end] = gi
-        rope_pos[start:end] = np.arange(end - start)
+        if gi == 0:
+            rope_pos[start:end] = np.arange(end - start)
+        else:
+            rope_pos[start:end] = sup_end + np.arange(end - start)
         start = end
     meta = {"sup_end": sup_end, "q_ends": q_ends, "group_id": group_id,
             "rope_pos": rope_pos}
