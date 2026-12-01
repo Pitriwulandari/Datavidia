@@ -193,7 +193,7 @@ def main():
                      for k, v in batch.items()}
             with torch.autocast(device_type=device.type, dtype=autocast_dtype,
                                 enabled=(device.type == "cuda")):
-                logits, _ = model(
+                logits = model(
                     batch["enc_ids"], batch["enc_role"], batch["enc_wpos"],
                     batch["enc_cpos"], batch["enc_rcpos"], batch["enc_pad_mask"],
                     batch["dec_ids"], batch["dec_role"], batch["dec_wpos"],
@@ -296,9 +296,12 @@ def main():
     if is_main and args.smoke_test:
         try:
             from infer_v2 import run_eval_val
+            import pandas as pd
             metrics_path = out_dir / "val_metrics_v2.json"
             split = splits_mod.load_split()
-            run_eval_val(raw_model, split, data_dir, device,
+            train_df = pd.read_csv(Path(data_dir) / "train.csv",
+                                   keep_default_na=False)
+            run_eval_val(raw_model, split, train_df, data_dir, device,
                          beam_size=2, n_perms=1,
                          max_val_machines=10, max_val_tr_machines=3,
                          out_path=metrics_path)

@@ -502,6 +502,22 @@ def run_eval_val_shard(model, split, train_df, device, beam_size, n_perms,
     return payload
 
 
+def run_eval_val(model, split, train_df, data_dir, device,
+                 beam_size=6, n_perms=8, max_val_machines=None,
+                 max_val_tr_machines=None, out_path=None, out_probs=None):
+    """Single-process full validation (used by --smoke-test in train_v2)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        shard = Path(td) / "shard_0_eval.json"
+        run_eval_val_shard(model, split, train_df, device, beam_size, n_perms,
+                           0, 1, max_val_machines, max_val_tr_machines, shard)
+        met = Path(out_path) if out_path else Path("val_metrics_v2.json")
+        pr = Path(out_probs) if out_probs else Path(str(met).replace(
+            "metrics", "probs"))
+        report = merge_eval_shards([shard], met, pr)
+    return report
+
+
 def merge_eval_shards(shard_paths, out_metrics, out_probs):
     records, probs = [], {}
     for sp in shard_paths:

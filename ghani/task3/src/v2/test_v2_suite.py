@@ -377,13 +377,13 @@ def test7_sharding():
     train_df = pd.read_csv(data_dir / "train.csv", keep_default_na=False)
     with tempfile.TemporaryDirectory() as td:
         # single shard
-        p1 = Path(td) / "s1_eval.json"
+        p1 = Path(td) / "single_eval.json"
         infer_v2.run_eval_val_shard(m, split, train_df, dev, beam_size=2,
                                    n_perms=1, shard_idx=0, num_shards=1,
                                    max_val_t=6, max_val_tr=0, out_json=p1)
         # two shards
-        p0 = Path(td) / "s0_eval.json"
-        p2 = Path(td) / "s1_eval.json"
+        p0 = Path(td) / "shard0_eval.json"
+        p2 = Path(td) / "shard1_eval.json"
         infer_v2.run_eval_val_shard(m, split, train_df, dev, beam_size=2,
                                    n_perms=1, shard_idx=0, num_shards=2,
                                    max_val_t=6, max_val_tr=0, out_json=p0)
@@ -411,7 +411,7 @@ def _run(cmd, cwd):
 
 def test8_smoke():
     print("== Test 8: end-to-end smoke ==")
-    v2dir = _HERE
+    v2dir = _HERE.parent
     out = Path(tempfile.mkdtemp()) / "smoke_models"
     ckpt_out = out
     r = _run([sys.executable, "train_v2.py", "--config", "tiny",
@@ -442,7 +442,7 @@ def test8_smoke():
 
 def test9_resume():
     print("== Test 9: resume global_step/epoch/best_score ==")
-    v2dir = _HERE
+    v2dir = _HERE.parent
     out = Path(tempfile.mkdtemp()) / "resume_models"
     r1 = _run([sys.executable, "train_v2.py", "--config", "tiny",
                "--smoke-test", "--epochs", "1", "--out-dir", str(out)], v2dir)
@@ -475,15 +475,22 @@ def test10_notebook():
     check("nbformat v4", nb.get("nbformat") == 4)
     check("5 cells", len(nb["cells"]) == 5)
     src_all = "\n".join("".join(c["source"]) for c in nb["cells"])
-    # embedded sources present & no drift: rebuild materialize payload check
+    # embedded sources present & no drift: parse the embedded JSON payload
     cell2 = "".join(nb["cells"][1]["source"])
     drift = []
+    marker = "_files = json.loads("
+    i = cell2.index(marker) + len(marker)
+    # payload is a JSON string literal; find matching close paren line
+    payload_line = cell2[i:cell2.index("\n", i)].strip()
+    if payload_line.endswith(")"):
+        payload_line = payload_line[:-1]
+    embedded = json.loads(json.loads(payload_line))
     for rel in ["common/__init__.py", "common/tokenizer.py", "common/splits.py",
                 "common/metrics.py", "common/submission.py",
                 "v2/__init__.py", "v2/tokenizer_v2.py", "v2/model_v2.py",
                 "v2/dataset_v2.py", "v2/train_v2.py", "v2/infer_v2.py"]:
-        content = (_HERE.parent / rel).read_text(encoding="utf-8")
-        if content not in cell2:
+        content = (_HERE.parent.parent / rel).read_text(encoding="utf-8")
+        if embedded.get(rel) != content:
             drift.append(rel)
     check("0 source drift", not drift, f"drift={drift}")
     check("recursive kaggle input", "/kaggle/input/**/train.csv" in src_all)
