@@ -123,3 +123,18 @@ $$\text{Accuracy@2} = \frac{1}{N} \sum_{i=1}^{N} \mathbf{1}\bigl[y_i = a_i \;\lo
 > 1. Seluruh skor LB di atas merupakan kelipatan persis dari `1/1410` (`30% × 4.700 = 1.410` query), mengonfirmasi Public LB = ~300 mesin dan Private LB = ~700 mesin (`3.290` query).
 > 2. Peringkat #1 sudah menembus `0.86453`, membuktikan aturan mesin sandi tersebut **dapat dipelajari hingga >86%** dari 6 contoh *support* / 13 contoh *train*, jauh melampaui pendekatan naif (`0.05–0.37`).
 > 3. **Langkah Wajib Pertama Setelah Dataset Selesai Diunduh:** Bedah langsung `train.csv` & `test.csv` mentah (distribusi panjang kalimat/kata, kesamaan kosa kata antar mesin, jumlah contoh transisi kata akibat spasi tidak berubah, hubungan `input` ↔ `output` pada contoh yang sama dalam `train.csv`, sifat memori *state*, dan distribusi kata ulang dalam kalimat yang sama) sebelum merancang arsitektur model.
+
+---
+
+## 📋 Pembaruan Aturan & FAQ Resmi Panitia (Hari 1–2)
+
+Berikut rangkuman ketentuan kepatuhan terbaru yang **wajib dipatuhi 100%** untuk submission yang sah (Private LB):
+
+- **Wajib Pure Encoder (FAQ #5 & #11 + pengumuman WhatsApp panitia):** Dilarang segala jenis Decoder — Decoder-Only (GPT), Encoder-Decoder, Seq2Seq, GRU, LSTM — **bahkan bila dilatih dari nol pada `train.csv`**. Prediksi harus keluar langsung dari *single forward pass* model non-autoregresif (Pure Encoder).
+- **Dilarang Post-Processing Transform / Rule Solver (FAQ #4 & #17):** Tidak boleh menulis fungsi transformasi/unwrapper palindrom atau solver operasi manual apa pun pada keluaran; setiap karakter output wajib lahir dari probabilitas forward pass model.
+- **Larangan Keras Tambahan (FAQ #1, #2, #9, #12, #16, #19):** Tidak boleh data sintetik/eksternal, permutasi alfabet, distilasi label aturan, kNN retrieval mesin latih, update bobot pada `test.csv` (test-time training), maupun hardcode `task_id` uji.
+- **Yang Sah Digunakan:**
+  - **FAQ #18 — Feature engineering otomatis hasil EDA:** hitungan huruf per kelas fonologis `mod p` dan pergeseran/kecocokan huruf output vs huruf input yang sejajar pada contoh `support`.
+  - **FAQ #13 & #7 — Real prefix truncation `words[:k]`** (potong kalimat asli kiri-ke-kanan) dan **acak urutan kalimat support** dari mesin yang sama.
+  - **FAQ #3 & #15 — Konteks support saat inferensi:** memasukkan contoh `support` (`6` baris `test.csv` mesin `T`, `13` baris `train.csv` mesin `TR`) ke input model saat inferensi.
+- **Implikasi Internal:** `v1` (Decoder-Only, `LB = 0.64255`) dan `v2` (Enc-Dec, `LB = 0.67659`) menjadi **arsip/diagnostik saja** — tidak boleh dipilih untuk Private LB dan tidak boleh di-ensemble dengan model Pure Encoder (`v3`).
