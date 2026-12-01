@@ -82,7 +82,7 @@ def main():
     p.add_argument("--label-smooth", type=float, default=0.01)
     p.add_argument("--mix-warmup-epochs", type=int, default=3)
     p.add_argument("--dropout", type=float, default=None)
-    p.add_argument("--max-len", type=int, default=1664)
+    p.add_argument("--max-len", type=int, default=1792)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--eval-every", type=int, default=3)
     p.add_argument("--eval-n-perms", type=int, default=1)

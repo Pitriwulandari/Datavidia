@@ -153,14 +153,12 @@ class Task3V3Dataset(Dataset):
     def _pack(self, sup, qry, tid, idx):
         # pack support once; add queries from the front, drop from the END
         # if token budget exceeded — support tokens are NEVER cut.
-        while len(qry) > 3:
+        while True:
             acc, slot_infos, meta = pack_episode(sup, qry)
             d = acc.finalize(self.max_len)
-            if slot_infos and slot_infos[-1][0] + 22 <= d["valid_len"]:
+            if len(qry) <= 3 or (slot_infos and slot_infos[-1][0] + 22 <= d["valid_len"]):
                 break
             qry = qry[:-1]
-        acc, slot_infos, meta = pack_episode(sup, qry)
-        d = acc.finalize(self.max_len)
         slot_infos = [(s, y, yw) for s, y, yw in slot_infos if s + 22 <= d["valid_len"]]
         item = {"tid": tid, "midx": idx, "valid_len": d["valid_len"],
                 "group_id": meta["group_id"][:d["valid_len"]],
