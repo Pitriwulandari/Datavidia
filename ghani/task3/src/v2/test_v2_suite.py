@@ -499,8 +499,8 @@ def test10_notebook():
     check("max-train-hours 8.5", "8.5" in src_all)
     check("0 internet install", "pip install" not in src_all
           and "!pip" not in src_all and "!git" not in src_all)
-    check("epochs 60", '"60"' in src_all or "--epochs" in src_all)
-    check("n-perms 8", '"8"' in src_all)
+    check("epochs 36", '"36"' in src_all and "--epochs" in src_all)
+    check("n-perms 4", '"4"' in src_all)
 
 
 def main():

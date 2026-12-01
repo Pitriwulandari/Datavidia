@@ -93,7 +93,7 @@ def main():
     is_main = rank == 0
 
     cfg = CONFIGS["tiny"] if (args.config == "tiny" or args.smoke_test) else CONFIGS["v2_base"]
-    epochs = args.epochs if args.smoke_test else (args.epochs or (2 if args.config == "tiny" else 60))
+    epochs = args.epochs if args.smoke_test else (args.epochs or (2 if args.config == "tiny" else 36))
     if args.smoke_test:
         epochs = args.epochs or 2
 
@@ -232,7 +232,8 @@ def main():
         quick_score = None
         eval_n = min(args.eval_n_machines, 20) if args.smoke_test else args.eval_n_machines
         if is_main and args.eval_every_epochs > 0 and (epoch + 1) % args.eval_every_epochs == 0:
-            quick_score = quick_eval(raw_model, data_dir, eval_n, device, world)
+            quick_score = quick_eval(raw_model, data_dir, eval_n, device, world,
+                                     pairs_by_tid=ds.mp._pairs_by_tid)
 
         improved = quick_score is not None and quick_score > best_score
         if improved:
@@ -273,7 +274,8 @@ def main():
 
     if is_main and last_epoch >= start_epoch and quick_score is None and args.eval_every_epochs > 0:
         eval_n = min(args.eval_n_machines, 20) if args.smoke_test else args.eval_n_machines
-        quick_score = quick_eval(raw_model, data_dir, eval_n, device, world)
+        quick_score = quick_eval(raw_model, data_dir, eval_n, device, world,
+                                 pairs_by_tid=ds.mp._pairs_by_tid)
         if quick_score is not None and quick_score > best_score:
             best_score = quick_score
             state = {
@@ -315,7 +317,8 @@ def main():
         print(f"[done] total time {(time.time()-t0)/60:.1f} min")
 
 
-def quick_eval(model, data_dir, n_machines: int, device, world: int = 1):
+def quick_eval(model, data_dir, n_machines: int, device, world: int = 1,
+               pairs_by_tid: dict | None = None):
     """Fast val_T eval (beam=2, n_perms=1) on first n sorted val_T ids."""
     try:
         import pandas as pd
@@ -324,8 +327,9 @@ def quick_eval(model, data_dir, n_machines: int, device, world: int = 1):
         from common import splits as splits_mod
 
         split = splits_mod.load_split()
-        tr = pd.read_csv(Path(data_dir) / "train.csv", keep_default_na=False)
-        pairs_by_tid = splits_mod.build_pairs_by_tid(tr)
+        if pairs_by_tid is None:
+            tr = pd.read_csv(Path(data_dir) / "train.csv", keep_default_na=False)
+            pairs_by_tid = splits_mod.build_pairs_by_tid(tr)
         tids = sorted(split["val_T"].keys())[:n_machines]
         ys, p1s, p2s = [], [], []
         model.eval()

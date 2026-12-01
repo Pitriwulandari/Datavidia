@@ -102,7 +102,7 @@ else:
     cmd = [sys.executable, train_py]
 cmd += [
     "--config", "v2_base",
-    "--epochs", "60",
+    "--epochs", "36",
     "--batch-size", "8",
     "--eval-n-machines", "40",
     "--out-dir", MODELS,
@@ -119,7 +119,7 @@ print("training cell done")
 '''
 
 
-_CELL45_TMPL = r'''# Cell @CELL_NO@ — @TITLE@ (beam=6, n_perms=8, 2-GPU sharded inference)
+_CELL45_TMPL = r'''# Cell @CELL_NO@ — @TITLE@ (beam=6, n_perms=4, 2-GPU sharded inference)
 import os, sys, subprocess, json, glob
 import torch
 
@@ -139,13 +139,14 @@ procs = []
 nshards = min(2, ngpu) if ngpu >= 1 else 1
 for s in range(nshards):
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = str(s) if ngpu >= 2 else ""
+    if ngpu >= 2:
+        env["CUDA_VISIBLE_DEVICES"] = str(s)
     env["PYTHONUNBUFFERED"] = "1"
     cmd = [sys.executable, infer_py,
            "--checkpoint", ckpt,
            mode_flag,
            "--beam-size", "6",
-           "--n-perms", "8",
+           "--n-perms", "4",
            "--shard-idx", str(s),
            "--num-shards", str(nshards),
            "--work-dir", SHARDS,

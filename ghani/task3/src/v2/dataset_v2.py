@@ -122,9 +122,11 @@ def make_episode(pairs, seed, epoch, idx,
         sup_i = set(rng.sample(range(n), k_sup))
         query_i = [i for i in range(n) if i not in sup_i]
 
+    sup_order = list(sup_i)
+    rng.shuffle(sup_order)
     sup_pairs = [_truncate_prefix(pairs[i], 4, 0.20, rng)
-                 for i in sorted(sup_i)]
-    query_pairs = [_truncate_prefix(pairs[i], 2, 0.30, rng)
+                 for i in sup_order]
+    query_pairs = [_truncate_prefix(pairs[i], 1, 0.30, rng)
                    for i in query_i]
 
     # encode support sentences; drop from the end at sentence boundary
@@ -258,7 +260,7 @@ class BucketBatchSampler:
 
     def _batches(self):
         n = len(self.ds)
-        rng = random.Random(self.seed * 7919 + self.epoch * 104729 + self.rank)
+        rng = random.Random(self.seed * 7919 + self.epoch * 104729)
         order = list(range(n))
         rng.shuffle(order)
         batches = []

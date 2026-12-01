@@ -53,6 +53,8 @@ def _apply_rope(x, cos, sin):
     # x: [B, H, T, D]; cos/sin: [T, D/2] or [B, 1, T, D/2]
     d = x.shape[-1]
     x1, x2 = x[..., : d // 2], x[..., d // 2:]
+    cos = cos.to(x.dtype)
+    sin = sin.to(x.dtype)
     if cos.dim() == 2:
         t = x.shape[2]
         cos = cos[:t].unsqueeze(0).unsqueeze(0)
@@ -135,6 +137,8 @@ class SelfAttention(nn.Module):
             v = torch.cat([vp, v_new], dim=2)
         else:
             k, v = k_new, v_new
+        if attn_mask is not None and attn_mask.is_floating_point() and attn_mask.dtype != q.dtype:
+            attn_mask = attn_mask.to(q.dtype)
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=attn_mask,
             dropout_p=self.drop_p if self.training else 0.0,
@@ -161,6 +165,8 @@ class CrossAttention(nn.Module):
         b, td, _ = x.shape
         q = self.q_proj(x).view(b, td, self.H, self.D).transpose(1, 2)
         k, v = ck, cv
+        if enc_pad_add is not None and enc_pad_add.is_floating_point() and enc_pad_add.dtype != q.dtype:
+            enc_pad_add = enc_pad_add.to(q.dtype)
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=enc_pad_add,
             dropout_p=self.drop_p if self.training else 0.0, is_causal=False)
@@ -235,10 +241,10 @@ class ModelV2(nn.Module):
     def _struct(self, ids, role, wpos, cpos, rcpos):
         return self.emb(ids, role, wpos, cpos, rcpos)
 
-    def _pad_additive(self, pad_mask):
+    def _pad_additive(self, pad_mask, dtype=torch.float32):
         # pad_mask: [B,T] bool True=valid -> additive [B,1,1,T] 0 / -inf
         return torch.zeros(pad_mask.shape[0], 1, 1, pad_mask.shape[1],
-                           device=pad_mask.device, dtype=torch.float32).masked_fill(
+                           device=pad_mask.device, dtype=dtype).masked_fill(
             ~pad_mask[:, None, None, :], float("-inf"))
 
     # ---- public API ------------------------------------------------------
@@ -259,7 +265,7 @@ class ModelV2(nn.Module):
         x = self._struct(enc_ids, enc_role, enc_wpos, enc_cpos, enc_rcpos)
         t = enc_ids.shape[1]
         cos_e = self.rope_cos[:t]; sin_e = self.rope_sin[:t]
-        add = self._pad_additive(enc_pad_mask)
+        add = self._pad_additive(enc_pad_mask, dtype=x.dtype)
         for layer in self.enc_layers:
             x = layer(x, cos_e, sin_e, enc_mask=add)
         memory = self.enc_norm(x)
@@ -278,8 +284,8 @@ class ModelV2(nn.Module):
         else:
             cross_kv_d = cross_kv
             enc_pad_d = enc_pad_mask
-        enc_pad_add = self._pad_additive(enc_pad_d)  # [B,1,1,Te]
         x = self._struct(dec_ids, dec_role, dec_wpos, dec_cpos, dec_rcpos)
+        enc_pad_add = self._pad_additive(enc_pad_d, dtype=x.dtype)  # [B,1,1,Te]
         td = dec_ids.shape[1]
         b = dec_ids.shape[0]
         if self_kv is not None:
@@ -297,11 +303,11 @@ class ModelV2(nn.Module):
             new_ok = (ii[:, None] - ii[None, :]) >= 0                  # [td,td]
             neg = float("-inf")
             self_mask = torch.full((b, 1, td, Tpast + td), neg,
-                                   device=dec_ids.device, dtype=torch.float32)
+                                   device=dec_ids.device, dtype=x.dtype)
             self_mask[:, :, :, :Tpast] = torch.where(
-                past_ok[:, None, None, :], 0.0, neg)
+                past_ok[:, None, None, :], 0.0, neg).to(x.dtype)
             self_mask[:, :, :, Tpast:] = torch.where(
-                new_ok[None, None], 0.0, neg)
+                new_ok[None, None], 0.0, neg).to(x.dtype)
         else:
             cos_d = self.rope_cos[:td]
             sin_d = self.rope_sin[:td]

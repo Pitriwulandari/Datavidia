@@ -105,8 +105,8 @@ def _kv_to_batch(kv_rows, lens, device):
     for li in range(n_layers):
         k0 = kv_rows[0][li][0]
         H, D = k0.shape[0], k0.shape[2]
-        kp = torch.zeros(B, H, Tmax, D, device=device)
-        vp = torch.zeros(B, H, Tmax, D, device=device)
+        kp = torch.zeros(B, H, Tmax, D, device=device, dtype=k0.dtype)
+        vp = torch.zeros(B, H, Tmax, D, device=device, dtype=k0.dtype)
         for b in range(B):
             L = int(lens[b].item())
             kp[b, :, :L] = kv_rows[b][li][0][:, :L]
@@ -153,13 +153,15 @@ def _prefill_dec(model, d, cross_kv, enc_pad_mask, device,
     ck, pm = _expand_xkv(cross_kv, enc_pad_mask, B, device)
     if kv_rows is not None:
         kv_pad, _ = _kv_to_batch(kv_rows, lens, device)
-        logits, new_kv = model.decode(
-            ids, feats["role"], feats["wpos"], feats["cpos"], feats["rcpos"],
-            ck, pm, self_kv=kv_pad, self_kv_len=lens, use_cache=True)
+        with _amp_autocast(device):
+            logits, new_kv = model.decode(
+                ids, feats["role"], feats["wpos"], feats["cpos"], feats["rcpos"],
+                ck, pm, self_kv=kv_pad, self_kv_len=lens, use_cache=True)
     else:
-        logits, new_kv = model.decode(
-            ids, feats["role"], feats["wpos"], feats["cpos"], feats["rcpos"],
-            ck, pm, use_cache=True)
+        with _amp_autocast(device):
+            logits, new_kv = model.decode(
+                ids, feats["role"], feats["wpos"], feats["cpos"], feats["rcpos"],
+                ck, pm, use_cache=True)
         # unwrap single-row kv to compact rows
         td = ids.shape[1]
         kv_rows = [[(k[0], v[0]) for k, v in new_kv]] if B == 1 else None
