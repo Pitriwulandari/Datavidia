@@ -50,12 +50,14 @@ def _rope_table(max_len: int, head_dim: int, base: float):
 
 
 def _apply_rope(x, cos, sin):
-    # x: [B, H, T, D]; cos/sin: [T, D/2]
+    # x: [B, H, T, D]; cos/sin: [T, D/2] or [B, 1, T, D/2]
     d = x.shape[-1]
     x1, x2 = x[..., : d // 2], x[..., d // 2:]
-    c = cos[: x.shape[2]].unsqueeze(0).unsqueeze(0)
-    s = sin[: x.shape[2]].unsqueeze(0).unsqueeze(0)
-    return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+    if cos.dim() == 2:
+        t = x.shape[2]
+        cos = cos[:t].unsqueeze(0).unsqueeze(0)
+        sin = sin[:t].unsqueeze(0).unsqueeze(0)
+    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
 
 
 # ----------------------------- config -------------------------------------
@@ -265,7 +267,7 @@ class ModelV2(nn.Module):
 
     def decode(self, dec_ids, dec_role, dec_wpos, dec_cpos, dec_rcpos,
                cross_kv, enc_pad_mask, enc_idx=None, self_kv=None,
-               use_cache=False):
+               self_kv_len=None, use_cache=False):
         """-> (logits [B,T,V], new_self_kv tuple per layer or None)."""
         b, td = dec_ids.shape
         if enc_idx is not None:
@@ -278,21 +280,32 @@ class ModelV2(nn.Module):
             enc_pad_d = enc_pad_mask
         enc_pad_add = self._pad_additive(enc_pad_d)  # [B,1,1,Te]
         x = self._struct(dec_ids, dec_role, dec_wpos, dec_cpos, dec_rcpos)
-        # absolute RoPE positions: offset by cached length
-        past = self_kv[0][0].shape[2] if self_kv is not None else 0
-        cos_d = self.rope_cos[past:past + td]
-        sin_d = self.rope_sin[past:past + td]
-        # causal mask when prefilling a segment on top of cache (td > 1)
-        self_mask = None
-        if self_kv is not None and td > 1:
-            total = past + td
-            allowed = torch.ones(td, total, dtype=torch.bool, device=dec_ids.device)
-            # new token i attends all past + new tokens j <= i
-            allowed[:, past:] = torch.tril(torch.ones(td, td, dtype=torch.bool,
-                                                       device=dec_ids.device))
-            self_mask = torch.zeros(1, 1, td, total, device=dec_ids.device,
-                                    dtype=torch.float32).masked_fill(
-                ~allowed[None, None], float("-inf"))
+        td = dec_ids.shape[1]
+        b = dec_ids.shape[0]
+        if self_kv is not None:
+            # per-row absolute RoPE positions: true_len_i + arange(td)
+            pos = self_kv_len[:, None].long() + torch.arange(
+                td, device=dec_ids.device)[None, :]
+            cos_d = self.rope_cos[pos][:, None]   # [B,1,td,D/2]
+            sin_d = self.rope_sin[pos][:, None]
+            # mask: real past cols (< len_i, contiguous) + causal new block;
+            # pad cols (len_i .. Tpast-1) blocked
+            Tpast = self_kv[0][0].shape[2]
+            ar_p = torch.arange(Tpast, device=dec_ids.device)
+            past_ok = (ar_p[None, :] < self_kv_len[:, None])          # [B,Tpast]
+            ii = torch.arange(td, device=dec_ids.device)
+            new_ok = (ii[:, None] - ii[None, :]) >= 0                  # [td,td]
+            neg = float("-inf")
+            self_mask = torch.full((b, 1, td, Tpast + td), neg,
+                                   device=dec_ids.device, dtype=torch.float32)
+            self_mask[:, :, :, :Tpast] = torch.where(
+                past_ok[:, None, None, :], 0.0, neg)
+            self_mask[:, :, :, Tpast:] = torch.where(
+                new_ok[None, None], 0.0, neg)
+        else:
+            cos_d = self.rope_cos[:td]
+            sin_d = self.rope_sin[:td]
+            self_mask = None
         new_self_kv = [] if use_cache else None
         kv_in = self_kv
         for i, layer in enumerate(self.dec_layers):
