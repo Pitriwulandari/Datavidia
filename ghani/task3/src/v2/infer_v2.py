@@ -620,7 +620,7 @@ def merge_test_shards(shard_paths, data_dir, out_csv, out_probs):
 # -------------------------------------------------------------------- cli
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--checkpoint", default=None)
     p.add_argument("--eval-val", action="store_true")
     p.add_argument("--predict-test", action="store_true")
     p.add_argument("--merge-shards", default=None,
@@ -642,6 +642,7 @@ def main():
         d = Path(args.merge_shards)
         if args.eval_val:
             paths = sorted(d.glob("shard_*_eval.json"))
+            assert paths, f"no shard_*_eval.json files found in {d}"
             rep = merge_eval_shards(
                 paths, args.out or "val_metrics_v2.json",
                 args.out_probs or "val_probs_v2.json")
@@ -649,6 +650,7 @@ def main():
                               if k in rep}, indent=2))
         elif args.predict_test:
             paths = sorted(d.glob("shard_*_test.json"))
+            assert paths, f"no shard_*_test.json files found in {d}"
             out_csv = args.out or "sub_v2_task3.csv"
             out_probs = args.out_probs or "test_probs_v2.json"
             df, stats = merge_test_shards(paths, args.data_dir or ".",
@@ -656,12 +658,15 @@ def main():
             print(f"[merge] wrote {out_csv} rows={len(df)} sha256={stats['sha256'][:16]}")
         return
 
+    if not args.checkpoint:
+        p.error("--checkpoint is required unless --merge-shards is set")
+
     data_dir = Path(args.data_dir) if args.data_dir else splits_mod.find_data_dir()
     train_df = __import__("pandas").read_csv(data_dir / "train.csv",
                                              keep_default_na=False)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, ckpt = load_checkpoint(args.checkpoint, device)
-    split = splits_mod.load_split()
+    split = splits_mod.load_split(data_dir=data_dir)
     work = Path(args.work_dir)
 
     if args.eval_val:
