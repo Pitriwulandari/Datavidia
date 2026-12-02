@@ -113,3 +113,8 @@ ghani/CATATAN-MODEL-AGENT.md
 
 # Komunikasi & handoff Planner <-> Devin (tidak di-push ke GitHub)
 devin/
+
+pitri/task3/models/
+pitri/task3/cache/
+submissions/
+task-3-datavidia-11-0/
