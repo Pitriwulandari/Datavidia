@@ -498,15 +498,15 @@ def main():
 
     if args.merge_shards:
         d = Path(args.merge_shards)
-        if args.eval_val:
-            paths = sorted(d.glob("shard_*_eval.json"))
-            assert paths, f"no shard_*_eval.json in {d}"
-            rep = merge_eval_shards(paths, args.out or "val_metrics_v4.json",
-                                    args.out_probs or "val_probs_v4.json")
-            print(json.dumps({k: rep[k] for k in ("acc1", "acc2", "composite")
-                              if k in rep}, indent=2))
-        elif args.predict_test:
-            if args.ensemble_probs:
+        if args.ensemble_probs:
+            if args.eval_val:
+                probs = ensemble_probs_files(
+                    args.ensemble_probs, args.ensemble_weights)
+                out_probs = args.out_probs or "val_probs_v4_ens.json"
+                Path(out_probs).parent.mkdir(parents=True, exist_ok=True)
+                Path(out_probs).write_text(json.dumps(probs, indent=2))
+                print(f"[ensemble] wrote merged probs -> {out_probs}")
+            elif args.predict_test:
                 probs = ensemble_probs_files(
                     args.ensemble_probs, args.ensemble_weights)
                 out_csv = args.out or "sub_v4_task3.csv"
@@ -515,21 +515,22 @@ def main():
                     probs, args.data_dir or ".", out_csv, out_probs)
                 print(f"[ensemble] wrote {out_csv} rows={len(df)} "
                       f"sha256={stats['sha256'][:16]}")
-            else:
-                paths = sorted(d.glob("shard_*_test.json"))
-                assert paths, f"no shard_*_test.json in {d}"
-                out_csv = args.out or "sub_v4_task3.csv"
-                out_probs = args.out_probs or "test_probs_v4.json"
-                df, stats = merge_test_shards(paths, args.data_dir or ".",
-                                              out_csv, out_probs)
-                print(f"[merge] wrote {out_csv} rows={len(df)} "
-                      f"sha256={stats['sha256'][:16]}")
-        elif args.eval_val and args.ensemble_probs:
-            probs = ensemble_probs_files(
-                args.ensemble_probs, args.ensemble_weights)
-            out_probs = args.out_probs or "val_probs_v4_ens.json"
-            Path(out_probs).write_text(json.dumps(probs, indent=2))
-            print(f"[ensemble] wrote merged probs -> {out_probs}")
+        elif args.eval_val:
+            paths = sorted(d.glob("shard_*_eval.json"))
+            assert paths, f"no shard_*_eval.json in {d}"
+            rep = merge_eval_shards(paths, args.out or "val_metrics_v4.json",
+                                    args.out_probs or "val_probs_v4.json")
+            print(json.dumps({k: rep[k] for k in ("acc1", "acc2", "composite")
+                              if k in rep}, indent=2))
+        elif args.predict_test:
+            paths = sorted(d.glob("shard_*_test.json"))
+            assert paths, f"no shard_*_test.json in {d}"
+            out_csv = args.out or "sub_v4_task3.csv"
+            out_probs = args.out_probs or "test_probs_v4.json"
+            df, stats = merge_test_shards(paths, args.data_dir or ".",
+                                          out_csv, out_probs)
+            print(f"[merge] wrote {out_csv} rows={len(df)} "
+                  f"sha256={stats['sha256'][:16]}")
         return
 
     if not args.checkpoint:

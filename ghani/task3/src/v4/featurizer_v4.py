@@ -455,32 +455,39 @@ def compute_machine_profile(support_rows):
             if tot:
                 c_word[c, pi] = same / tot
 
-    # c_shift_v / c_shift_c [20,5]: purity of aligned forward-shift
+    # c_shift_v / c_shift_c [20,5]: vectorized purity of aligned forward-shift
     # grouped by (class residue cnt_word[c] % p)
-    def _shift_purity(is_vowel):
+    v_sh_list, v_cw_list, c_sh_list, c_cw_list = [], [], [], []
+    for iw, ow, cnts in parsed:
+        for k, w in enumerate(iw):
+            o = ow[k] if k < len(ow) else ""
+            Lw, Lo = len(w), len(o)
+            cw = cnts[k]
+            for j in range(min(Lw, Lo, 22)):
+                sh = _fwd_shift(w[j], o[j])
+                if w[j] in "aeiou":
+                    v_sh_list.append(sh); v_cw_list.append(cw)
+                else:
+                    c_sh_list.append(sh); c_cw_list.append(cw)
+
+    def _shift_purity(sh_list, cw_list):
         out = np.full((N_CLASSES, 5), 0.5, np.float64)
+        tot = len(sh_list)
+        if tot < 2:
+            return out
+        sh_arr = np.asarray(sh_list, dtype=np.int64)      # [M]
+        cw_arr = np.stack(cw_list)                         # [M, 20]
         for c in range(N_CLASSES):
+            col = cw_arr[:, c]
             for pi, p_ in enumerate(P_LIST):
-                residue_shift = defaultdict(lambda: defaultdict(int))
-                tot = 0
-                for iw, ow, cnts in parsed:
-                    for k, w in enumerate(iw):
-                        o = ow[k] if k < len(ow) else ""
-                        Lw, Lo = len(w), len(o)
-                        r = int(cnts[k][c]) % p_
-                        for j in range(min(Lw, Lo, 22)):
-                            if (w[j] in "aeiou") != is_vowel:
-                                continue
-                            residue_shift[r][_fwd_shift(w[j], o[j])] += 1
-                            tot += 1
-                if tot < 2:
-                    continue
-                pure = sum(max(v.values()) for v in residue_shift.values())
-                out[c, pi] = pure / tot
+                res = col % p_
+                flat = res * 27 + sh_arr
+                cnts_f = np.bincount(flat, minlength=p_ * 27).reshape(p_, 27)
+                out[c, pi] = float(cnts_f.max(axis=1).sum()) / tot
         return out
 
-    c_sv = _shift_purity(True)
-    c_sc = _shift_purity(False)
+    c_sv = _shift_purity(v_sh_list, v_cw_list)
+    c_sc = _shift_purity(c_sh_list, c_cw_list)
 
     dl = morph["dl"]
     n = max(1, morph["tot"])

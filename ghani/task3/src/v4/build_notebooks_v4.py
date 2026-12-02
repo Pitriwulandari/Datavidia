@@ -99,28 +99,44 @@ MODELS_DIR = f"/content/drive/MyDrive/datavidia_task3/models_{RUN_NAME}"
 os.makedirs(MODELS_DIR, exist_ok=True)
 print("MODELS_DIR (persisten di Drive):", MODELS_DIR)
 
-# copy CSVs ke local cepat (hindari baca dataset mount tiap epoch)
+# copy CSVs ke local cepat (cek path langsung dulu, baru glob fallback)
 DATA_LOCAL = "/content/task3_data"
 os.makedirs(DATA_LOCAL, exist_ok=True)
-cands = []
-for base in ["/content", "/kaggle/input", os.getcwd()]:
-    for tr in glob.glob(os.path.join(base, "**", "train.csv"), recursive=True):
-        cand = os.path.dirname(tr)
-        if os.path.exists(os.path.join(cand, "test.csv")):
-            cands.append(cand)
-assert cands, "train.csv/test.csv tidak ditemukan — upload CSV ke /content atau tambahkan dataset"
-SRC_DATA = cands[0]
+EXPLICIT = [
+    "/content/drive/MyDrive/datavidia_task3/data",
+    "/content/drive/MyDrive/Task-3-Datavidia-11.0",
+    "/content/task3_data",
+    "/content/data",
+]
+SRC_DATA = None
+for cand in EXPLICIT:
+    if os.path.exists(os.path.join(cand, "train.csv")) and os.path.exists(os.path.join(cand, "test.csv")):
+        SRC_DATA = cand
+        break
+if SRC_DATA is None:
+    for base in ["/content/drive/MyDrive/datavidia_task3", "/content", "/kaggle/input", os.getcwd()]:
+        if not os.path.exists(base):
+            continue
+        for tr in glob.glob(os.path.join(base, "**", "train.csv"), recursive=True):
+            cand = os.path.dirname(tr)
+            if os.path.exists(os.path.join(cand, "test.csv")):
+                SRC_DATA = cand
+                break
+        if SRC_DATA:
+            break
+assert SRC_DATA, "train.csv/test.csv tidak ditemukan — letakkan di MyDrive/datavidia_task3/data/"
 for fn in ["train.csv", "test.csv", "sample_submission.csv"]:
     src = os.path.join(SRC_DATA, fn)
-    if os.path.exists(src):
-        shutil.copy2(src, os.path.join(DATA_LOCAL, fn))
+    dst = os.path.join(DATA_LOCAL, fn)
+    if os.path.exists(src) and (not os.path.exists(dst) or os.path.getsize(src) != os.path.getsize(dst)):
+        shutil.copy2(src, dst)
 os.environ["TASK3_DATA_DIR"] = DATA_LOCAL
-print("DATA_LOCAL =", DATA_LOCAL, "| files:", sorted(os.listdir(DATA_LOCAL)))
+print("SRC_DATA =", SRC_DATA, "-> DATA_LOCAL =", DATA_LOCAL, "| files:", sorted(os.listdir(DATA_LOCAL)))
 ''')
 
 COLAB_CELLS.append(_materialize_cell("'/content/task3_src'"))
 
-COLAB_CELLS.append(r'''# Colab Cell 3 — Training v4_base (auto-resume last_v4.pt dari Drive)
+COLAB_CELLS.append(r'''# Colab Cell 3 — Training v4 (live output stream + auto-resume last_v4.pt dari Drive)
 import os, sys, subprocess, time
 SRC = "/content/task3_src"
 train_py = os.path.join(SRC, "v4", "train_v4.py")
@@ -143,11 +159,17 @@ if os.path.exists(last):
     print("resuming from", last)
 print("RUN:", " ".join(cmd), flush=True)
 t0 = time.time()
-subprocess.run(cmd, check=True, cwd="/content")
+env = dict(os.environ); env["PYTHONUNBUFFERED"] = "1"
+proc = subprocess.Popen(cmd, cwd="/content", env=env, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True, bufsize=1)
+for line in proc.stdout:
+    print(line, end="", flush=True)
+rc = proc.wait()
+assert rc == 0, f"train_v4 failed rc={rc}"
 print(f"training done in {(time.time()-t0)/3600:.2f}h ->", MODELS_DIR, flush=True)
 ''')
 
-COLAB_CELLS.append(r'''# Colab Cell 4 — eval-val (n_perms=8) -> Drive
+COLAB_CELLS.append(r'''# Colab Cell 4 — eval-val (n_perms=8 + merge-shards) -> Drive
 import os, sys, subprocess, glob
 SRC = "/content/task3_src"
 infer_py = os.path.join(SRC, "v4", "infer_v4.py")
@@ -159,24 +181,36 @@ WORK = "/content/work_v4"
 os.makedirs(WORK, exist_ok=True)
 for f in glob.glob(os.path.join(WORK, "shard_*_eval.json")):
     os.remove(f)
+env = dict(os.environ); env["PYTHONUNBUFFERED"] = "1"
 cmd = [sys.executable, "-u", infer_py,
        "--checkpoint", ckpt,
        "--eval-val",
        "--n-perms", "8",
        "--shard-idx", "0", "--num-shards", "1",
        "--work-dir", WORK,
-       "--data-dir", "/content/task3_data",
-       "--out", os.path.join(MODELS_DIR, f"val_metrics_{RUN_NAME}.json"),
-       "--out-probs", os.path.join(MODELS_DIR, f"val_probs_{RUN_NAME}.json")]
+       "--data-dir", "/content/task3_data"]
 print("RUN:", " ".join(cmd), flush=True)
-subprocess.run(cmd, check=True, cwd="/content")
-import json as _json
+p1 = subprocess.Popen(cmd, cwd="/content", env=env, stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT, text=True, bufsize=1)
+for line in p1.stdout:
+    print(line, end="", flush=True)
+assert p1.wait() == 0, "eval-val shard 0 failed"
+
 _mp = os.path.join(MODELS_DIR, f"val_metrics_{RUN_NAME}.json")
+_pp = os.path.join(MODELS_DIR, f"val_probs_{RUN_NAME}.json")
+merge_cmd = [sys.executable, "-u", infer_py,
+             "--merge-shards", WORK,
+             "--eval-val",
+             "--out", _mp,
+             "--out-probs", _pp,
+             "--data-dir", "/content/task3_data"]
+print("RUN merge:", " ".join(merge_cmd), flush=True)
+subprocess.run(merge_cmd, check=True, cwd="/content", env=env)
 if os.path.exists(_mp):
     print("VAL METRICS:", open(_mp).read()[:4000])
 ''')
 
-COLAB_CELLS.append(r'''# Colab Cell 5 — predict-test (n_perms=8) -> submission.csv di Drive
+COLAB_CELLS.append(r'''# Colab Cell 5 — predict-test (n_perms=8 + merge-shards) -> submission.csv di Drive
 import os, sys, subprocess, glob
 SRC = "/content/task3_src"
 infer_py = os.path.join(SRC, "v4", "infer_v4.py")
@@ -188,19 +222,33 @@ WORK = "/content/work_v4"
 os.makedirs(WORK, exist_ok=True)
 for f in glob.glob(os.path.join(WORK, "shard_*_test.json")):
     os.remove(f)
+env = dict(os.environ); env["PYTHONUNBUFFERED"] = "1"
 cmd = [sys.executable, "-u", infer_py,
        "--checkpoint", ckpt,
        "--predict-test",
        "--n-perms", "8",
        "--shard-idx", "0", "--num-shards", "1",
        "--work-dir", WORK,
-       "--data-dir", "/content/task3_data",
-       "--out", os.path.join(MODELS_DIR, f"sub_{RUN_NAME}.csv"),
-       "--out-probs", os.path.join(MODELS_DIR, f"test_probs_{RUN_NAME}.json")]
+       "--data-dir", "/content/task3_data"]
 print("RUN:", " ".join(cmd), flush=True)
-subprocess.run(cmd, check=True, cwd="/content")
-import hashlib, pandas as _pd
+p1 = subprocess.Popen(cmd, cwd="/content", env=env, stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT, text=True, bufsize=1)
+for line in p1.stdout:
+    print(line, end="", flush=True)
+assert p1.wait() == 0, "predict-test shard 0 failed"
+
 _csv = os.path.join(MODELS_DIR, f"sub_{RUN_NAME}.csv")
+_tp = os.path.join(MODELS_DIR, f"test_probs_{RUN_NAME}.json")
+merge_cmd = [sys.executable, "-u", infer_py,
+             "--merge-shards", WORK,
+             "--predict-test",
+             "--out", _csv,
+             "--out-probs", _tp,
+             "--data-dir", "/content/task3_data"]
+print("RUN merge:", " ".join(merge_cmd), flush=True)
+subprocess.run(merge_cmd, check=True, cwd="/content", env=env)
+
+import hashlib, pandas as _pd
 _sha = hashlib.sha256(open(_csv,'rb').read()).hexdigest()
 _df = _pd.read_csv(_csv)
 _diff = (_df['pred_1'] != _df['pred_2']).mean()

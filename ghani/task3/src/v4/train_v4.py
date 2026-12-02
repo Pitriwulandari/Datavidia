@@ -135,7 +135,9 @@ def main():
     else:
         loader = DataLoader(ds, batch_sampler=sampler,
                             num_workers=args.num_workers,
-                            collate_fn=collate_v4, persistent_workers=True,
+                            collate_fn=collate_v4,
+                            pin_memory=(device.type == "cuda"),
+                            persistent_workers=True,
                             prefetch_factor=2)
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr,

@@ -413,18 +413,31 @@ class V4Model(nn.Module):
 
 def v4_loss(char_logits, mix_logits, len_logits, y, yw, y_len,
             eps=0.01, warmup=0.0):
-    """v3 mixture loss + 0.15 * aux length CE."""
-    loss, aux = v3_loss(char_logits, mix_logits, y, yw, eps=eps,
-                        warmup=warmup)
-    N, K, _ = len_logits.shape
-    # length head: pick best hypothesis by mix, CE vs y_len (0..20 -> 21 cls)
-    k_star = mix_logits.argmax(-1)
+    """v3 mixture loss + 0.15 * aux length CE using posterior k_star."""
+    N, K, L, V = char_logits.shape
+    logp = F.log_softmax(char_logits.float(), -1)
+    tgt_lp = logp.gather(-1, y[:, None, :, None].clamp(0, V - 1)
+                        .expand(-1, K, -1, 1)).squeeze(-1)
+    raw_seq_ll = (tgt_lp * yw[:, None, :]).sum(-1)
+    denom = yw.sum(-1).clamp_min(1.0)
+    log_pi = F.log_softmax(mix_logits.float(), -1)
+    L_mix = (-torch.logsumexp(log_pi + raw_seq_ll, dim=-1) / denom).mean()
+    k_star = (log_pi + raw_seq_ll).argmax(dim=-1).detach()
+    win_lp = logp[torch.arange(N, device=y.device), k_star]
+    L_smooth = ((-win_lp.mean(-1) * yw).sum(-1) / denom).mean()
+    L_warm = (-raw_seq_ll.mean(-1) / denom).mean()
+    loss = (1.0 - eps) * L_mix + eps * L_smooth + warmup * L_warm
+
     lp = len_logits[torch.arange(N, device=y.device), k_star]   # [N,22]
     tgt = y_len.clamp(0, len_logits.shape[-1] - 1)
     L_len = F.cross_entropy(lp.float(), tgt)
     len_pred = lp.argmax(-1)
     len_acc = (len_pred == tgt).float().mean()
-    return loss + 0.15 * L_len, {**aux, "len_acc": len_acc.detach(),
+    pi = mix_logits.float().softmax(-1)
+    ent = -(pi * pi.clamp_min(1e-9).log()).sum(-1).mean()
+    return loss + 0.15 * L_len, {"mix_entropy": ent.detach(),
+                                 "seq_ll": (raw_seq_ll / denom[:, None]).mean().detach(),
+                                 "len_acc": len_acc.detach(),
                                  "L_len": L_len.detach()}
 
 
