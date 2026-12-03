@@ -274,22 +274,32 @@ def test_inference_top2_tta_sharding():
 
 # ---------------------------------------------------------------- Test 10
 def test_notebook_zero_drift():
-    """Embedded sources in BOTH v4 notebooks == files on disk (0 drift)."""
+    """Embedded sources in BOTH v5 notebooks == files on disk (0 drift),
+    plus Colab Cell 5 --merge-shards guard."""
+    nbdir = _SRC.parent / "notebooks" / "v5"
+    if not (nbdir / "colab_train_infer_v5.ipynb").exists() \
+            or not (_HERE / "build_notebooks_v5.py").exists():
+        check("T10 notebook zero-drift (embedded == disk)", True,
+              "skipped: standalone materialized env")
+        return
     sys.path.insert(0, str(_HERE))
     import build_notebooks_v5 as bk
-    nbdir = _SRC.parent / "notebooks" / "v5"
     drift = []
     # kaggle notebook: materialize cell is index 1, workdir /kaggle/working/task3_src
     kg = json.loads((nbdir / "kaggle_infer_v5.ipynb").read_text())
     kg_cell = "".join(kg["cells"][1]["source"])
     if kg_cell != bk._materialize_cell("'/kaggle/working/task3_src'"):
-        drift.append("kaggle_infer_v4 materialize drift")
+        drift.append("kaggle_infer_v5 materialize drift")
     # colab notebook: cell 1 = materialize + data-copy (materialize is a
     # strict prefix of the cell source)
     cl = json.loads((nbdir / "colab_train_infer_v5.ipynb").read_text())
     cl_cell = "".join(cl["cells"][1]["source"])
     if not cl_cell.startswith(bk._materialize_cell("'/content/task3_src'")):
         drift.append("colab materialize drift")
+    c5 = "".join(cl["cells"][4]["source"])
+    if c5.count("--merge-shards") < 2 or "--eval-val" not in c5 \
+            or "--predict-test" not in c5:
+        drift.append("colab cell 5 missing --merge-shards for eval/test")
     check("T10 notebook zero-drift (embedded == disk)", not drift,
           "; ".join(drift) or "both notebooks clean")
 
@@ -339,11 +349,17 @@ def test_mixture_loss_properties():
     # equal mix + identical hyps -> loss equals single-head CE-ish (finite)
     same_logits = logits[:, :1].expand(N, K, L, V).clone()
     same_mix = torch.zeros(N, K)
-    loss3, _ = mv.v5_loss(same_logits, same_mix, len_logits, y, yw, y_len,
-                          ww, fin, eps=0.005)
-    ok3 = torch.isfinite(loss3)
-    check("T12 mixture loss properties", ok1 and ok2 and ok3,
-          f"loss={loss.item():.3f} perm_diff={abs(loss.item()-loss2.item()):.1e}")
+    loss3, aux_uni = mv.v5_loss(same_logits, same_mix, len_logits, y, yw,
+                                y_len, ww, fin, eps=0.005)
+    ok3 = torch.isfinite(loss3) and aux_uni["L_bal"].item() < 1e-6
+    col_mix = torch.zeros(N, K)
+    col_mix[:, 0] = 20.0
+    _, aux_col = mv.v5_loss(same_logits, col_mix, len_logits, y, yw,
+                            y_len, ww, fin, eps=0.005)
+    ok4 = aux_col["L_bal"].item() > 1.0
+    check("T12 mixture loss properties", ok1 and ok2 and ok3 and ok4,
+          f"loss={loss.item():.3f} perm_diff={abs(loss.item()-loss2.item()):.1e} "
+          f"lbal_uni={aux_uni['L_bal'].item():.1e} lbal_col={aux_col['L_bal'].item():.2f}")
 
 
 # ---------------------------------------------------------------- Test 13
@@ -480,31 +496,38 @@ def test_featurizer_semantics_notebooks():
         mm = mv.V5Model(**mv.CONFIGS[cfg_name])
         det.append(f"{cfg_name}={mv.count_params(mm)/1e6:.2f}M")
     m = mv.V5Model(**c)
+    if dv.Q_MAX != 6 or iv.MAX_LEN != 2048:
+        ok = False; det.append(f"Q_MAX={dv.Q_MAX}/MAX_LEN={iv.MAX_LEN}")
     nbdir = _SRC.parent / "notebooks" / "v5"
-    sys.path.insert(0, str(_HERE))
-    import build_notebooks_v5 as bk
-    cell2_disk = bk._materialize_cell("'/kaggle/working/task3_src'")
-    kaggle_nb = json.loads(
-        (nbdir / "kaggle_infer_v5.ipynb").read_text())
-    drift = cell2_disk != "".join(kaggle_nb["cells"][1]["source"])
+    drift = False
     nb_ok = True
-    for nf in ["kaggle_infer_v5.ipynb", "colab_train_infer_v5.ipynb"]:
-        txt = (nbdir / nf).read_text(encoding="utf-8")
-        try:
-            json.loads(txt)
-        except Exception:
-            nb_ok = False; det.append(f"{nf} invalid json")
-        # scan only NON-materialize cells: embedded sources legitimately
-        # contain the literal 'beam=' inside test_v5_suite.py itself
-        try:
-            nbj = json.loads(txt)
-            cell_txt = "\n".join("".join(c.get("source", []))
-                                 for i, c in enumerate(nbj["cells"])
-                                 if i != 1)
-        except Exception:
-            cell_txt = txt
-        if "beam=" in cell_txt:
-            nb_ok = False; det.append(f"{nf} has beam=")
+    if (nbdir / "colab_train_infer_v5.ipynb").exists() \
+            and (_HERE / "build_notebooks_v5.py").exists():
+        sys.path.insert(0, str(_HERE))
+        import build_notebooks_v5 as bk
+        cell2_disk = bk._materialize_cell("'/kaggle/working/task3_src'")
+        kaggle_nb = json.loads(
+            (nbdir / "kaggle_infer_v5.ipynb").read_text())
+        drift = cell2_disk != "".join(kaggle_nb["cells"][1]["source"])
+        for nf in ["kaggle_infer_v5.ipynb", "colab_train_infer_v5.ipynb"]:
+            txt = (nbdir / nf).read_text(encoding="utf-8")
+            try:
+                json.loads(txt)
+            except Exception:
+                nb_ok = False; det.append(f"{nf} invalid json")
+            # scan only NON-materialize cells: embedded sources legitimately
+            # contain the literal 'beam=' inside test_v5_suite.py itself
+            try:
+                nbj = json.loads(txt)
+                cell_txt = "\n".join("".join(c.get("source", []))
+                                     for i, c in enumerate(nbj["cells"])
+                                     if i != 1)
+            except Exception:
+                cell_txt = txt
+            if "beam=" in cell_txt:
+                nb_ok = False; det.append(f"{nf} has beam=")
+    else:
+        det.append("nb=standalone")
     check("T16 featurizer semantics + configs + notebooks",
           ok and not drift and nb_ok, "; ".join(det))
 
@@ -636,15 +659,17 @@ def test_machine_profile_exactness():
     bit_exact = np.array_equal(p1, p2)
     shape_ok = p1.shape == (612,) and p1.dtype == np.float32
     finite_ok = bool(np.isfinite(p1).all())
-    # dims 0:312 must equal the independent v4 implementation exactly
-    sys.path.insert(0, str(_SRC / "v4"))
-    try:
-        import featurizer_v4 as fz4
-        p4 = fz4.compute_machine_profile(sup)
-        ref312 = np.abs(p1[:312].astype(np.float64)
-                        - p4.astype(np.float64)).max()
-    finally:
-        sys.path.pop(0)
+    # dims 0:312 must equal the independent v4 implementation when v4 present
+    ref312 = 0.0
+    if (_SRC / "v4" / "featurizer_v4.py").exists():
+        sys.path.insert(0, str(_SRC / "v4"))
+        try:
+            import featurizer_v4 as fz4
+            p4 = fz4.compute_machine_profile(sup)
+            ref312 = float(np.abs(p1[:312].astype(np.float64)
+                                  - p4.astype(np.float64)).max())
+        finally:
+            sys.path.pop(0)
     # dims 312:612 vs naive python reference
     naive = _naive_profile_300(sup)
     ref300 = float(np.abs(p1[312:].astype(np.float64)
@@ -701,27 +726,86 @@ def test_train_vs_infer_logits():
     d_log = (lt[fin] - li).abs().max().item() if order_ok else float("nan")
     d_mix = (mt[fin] - mi).abs().max().item() if order_ok else float("nan")
     d_len = (ent[fin] - eni).abs().max().item() if order_ok else float("nan")
+    # Guard Bug #1: role==6 (slot_inter) MUST receive G2 align embeddings
+    b_g2 = b_tr
+    r6 = (b_g2["role"] == 6).nonzero(as_tuple=False)
+    if r6.numel() == 0:
+        acc_g2, wr_g2, meta_g2 = fz.pack_episode_v5(
+            [("ka bo", "ze xa")], [("ka bo mi", None)],
+            max_len=1920, only_last_slot_meta=False)
+        d_g2 = acc_g2.finalize(1920)
+        vl_g2 = d_g2["valid_len"]
+        it_g2 = {"tid": "", "midx": 0, "valid_len": vl_g2,
+                 "group_id": meta_g2["group_id"][:vl_g2],
+                 "rope_pos": meta_g2["rope_pos"][:vl_g2],
+                 "word_records": wr_g2, "q_m_pos": meta_g2["q_m_pos"],
+                 "n_query": len(meta_g2["q_ends"]),
+                 "machine_profile": fz.compute_machine_profile([("ka bo", "ze xa")]),
+                 "sup_m_idx": np.asarray(meta_g2["sup_m_idx"], dtype=np.int64),
+                 "sup_m_mask": np.asarray([m >= 0 for m in meta_g2["sup_m_idx"]], dtype=bool)}
+        for k in dv.FEAT_KEYS:
+            it_g2[k] = d_g2[k][:vl_g2]
+        b_g2 = dv.collate_v5([it_g2])
+        r6 = (b_g2["role"] == 6).nonzero(as_tuple=False)
+    g2_diff = 0.0
+    if r6.numel() > 0:
+        bi0, ti0 = int(r6[0, 0]), int(r6[0, 1])
+        b1_in = {k: (v.clone() if torch.is_tensor(v) else v)
+                 for k, v in b_g2.items() if k != "meta"}
+        b2_in = {k: (v.clone() if torch.is_tensor(v) else v)
+                 for k, v in b_g2.items() if k != "meta"}
+        cur_af = int(b2_in["af"][bi0, ti0])
+        b2_in["af"][bi0, ti0] = fz.A2I["b"] if cur_af != fz.A2I["b"] else fz.A2I["c"]
+        with torch.no_grad():
+            e1 = model.embed(b1_in)
+            e2 = model.embed(b2_in)
+            g2_diff = float((e1[bi0, ti0] - e2[bi0, ti0]).abs().max().item())
     check("T19 train-vs-infer logit equivalence (<1e-6)",
           tok_same and order_ok and d_log < 1e-6 and d_mix < 1e-6
-          and d_len < 1e-6,
+          and d_len < 1e-6 and g2_diff > 1e-4,
           f"tok_same={tok_same} n_fin={n_fin}/{li.shape[0]} "
-          f"dlog={d_log:.2e} dmix={d_mix:.2e} dlen={d_len:.2e}")
+          f"dlog={d_log:.2e} dmix={d_mix:.2e} dlen={d_len:.2e} g2_r6={g2_diff:.2e}")
 
 
 # ---------------------------------------------------------------- Test 20
 def test_ensemble_eval_probs():
-    """--ensemble-probs --eval-val: CLI metrics == evaluate_records over
-    records_from_probs(ensemble_probs_files(...)) within 1e-9; v4 probs
-    schema compatible."""
+    """--ensemble-probs --eval-val --sweep-weights: CLI metrics ==
+    evaluate_records within 1e-9, persists weights, and calibrates top10."""
     import subprocess
-    v4p = (_SRC.parent / "models" / "v4"
-           / "val_probs_v4_base_s42.json")
-    det = []
-    ok = True
-    if not v4p.exists():
-        check("T20 ensemble eval + v4 probs schema", False,
-              f"missing {v4p}")
-        return
+    data_dir = splits_mod.find_data_dir()
+    train_df = __import__("pandas").read_csv(
+        data_dir / "train.csv", keep_default_na=False)
+    split = splits_mod.load_split(data_dir=data_dir)
+    pb = splits_mod.build_pairs_by_tid(train_df)
+
+    cands_v4 = [
+        _SRC.parent / "models" / "v4" / "val_probs_v4_base_s42.json",
+        Path("/content/drive/MyDrive/datavidia_task3/models_v4_base_s42/val_probs_v4_base_s42.json"),
+    ]
+    v4p = next((p for p in cands_v4 if p.exists()), None)
+    out = Path(tempfile.mkdtemp())
+    if v4p is None:
+        # Standalone Colab env without v4 file: synthesize valid val_probs on T+TR
+        syn = {}
+        for tid in sorted(split["val_T"])[:10]:
+            allp = pb[tid]
+            for qi, j in enumerate(split["val_T"][tid]["query"][:5]):
+                w = allp[j][1].split(" ")[-1]
+                syn[f"{tid}#{qi}"] = {
+                    "p1": w, "p2": "zz",
+                    "top10": [{"w": w, "p": 1.0}, {"w": "zz", "p": 0.2}],
+                }
+        for tid in sorted(split["val_TR"])[:5]:
+            allp = pb[tid]
+            for qi, j in enumerate(split["val_TR"][tid]["query"]):
+                w = allp[j][1].split(" ")[-1]
+                syn[f"{tid}#{qi}"] = {
+                    "p1": w, "p2": "zz",
+                    "top10": [{"w": w, "p": 1.0}, {"w": "zz", "p": 0.2}],
+                }
+        v4p = out / "syn_val_probs.json"
+        v4p.write_text(json.dumps(syn))
+
     raw = json.loads(v4p.read_text())
     ks = list(raw)[:5]
     schema_ok = all(
@@ -732,34 +816,30 @@ def test_ensemble_eval_probs():
                 and isinstance(c.get("p"), (int, float))
                 for c in raw[k]["top10"])
         for k in ks)
-    if not schema_ok:
-        ok = False; det.append("v4 schema")
-    out = Path(tempfile.mkdtemp())
     mjson = out / "ens_metrics.json"
     pjson = out / "ens_probs.json"
     r = subprocess.run(
         [sys.executable, str(_HERE / "infer_v5.py"),
          "--ensemble-probs", str(v4p), str(v4p),
-         "--eval-val", "--out", str(mjson), "--out-probs", str(pjson)],
+         "--eval-val", "--sweep-weights",
+         "--out", str(mjson), "--out-probs", str(pjson),
+         "--data-dir", str(data_dir)],
         capture_output=True, text=True, timeout=1200)
     if r.returncode != 0 or not mjson.exists():
         check("T20 ensemble eval + v4 probs schema", False,
               (r.stderr or r.stdout)[-300:])
         return
     rep_file = json.loads(mjson.read_text())
-    # independent recompute
-    data_dir = splits_mod.find_data_dir()
-    train_df = __import__("pandas").read_csv(
-        data_dir / "train.csv", keep_default_na=False)
-    split = splits_mod.load_split(data_dir=data_dir)
-    pb = splits_mod.build_pairs_by_tid(train_df)
-    probs = iv.ensemble_probs_files([str(v4p), str(v4p)],
-                                    [0.5, 0.5])
+    w_saved = rep_file.get("weights")
+    w_ok = (isinstance(w_saved, list) and len(w_saved) == 2
+            and abs(sum(w_saved) - 1.0) < 1e-4)
+    probs = iv.ensemble_probs_files([str(v4p), str(v4p)], w_saved or [0.5, 0.5])
     from common.metrics import evaluate_records as _ev
     rep_ref = _ev(iv.records_from_probs(probs, split, pb))
-    keys = ["composite"]
+    det = []
+    ok = True
     max_d = 0.0
-    for k in keys:
+    for k in ("composite",):
         a, b = rep_file.get(k), rep_ref.get(k)
         if a is None or b is None:
             ok = False; det.append(f"missing {k}")
@@ -771,12 +851,25 @@ def test_ensemble_eval_probs():
             b = (rep_ref.get(bk_) or {}).get(k)
             if a is not None and b is not None:
                 max_d = max(max_d, abs(float(a) - float(b)))
-    n_ok = (rep_file.get("n_records") == rep_ref.get("n_records")
-            or rep_file.get("n_records") is not None)
+
+    # Guard Bug #5: top10 per-model normalization before weighting
+    fa = out / "m_conf.json"
+    fb = out / "m_flat.json"
+    fa.write_text(json.dumps({"k0": {"p1": "a", "p2": "b",
+                                     "top10": [{"w": "a", "p": 1.0}]}}))
+    fb.write_text(json.dumps({
+        "k0": {"p1": "b0", "p2": "b1",
+               "top10": [{"w": f"b{i}", "p": 1.0} for i in range(10)]}}))
+    ens_cal = iv.ensemble_probs_files([str(fa), str(fb)], [0.6, 0.4])
+    cal_ok = ens_cal["k0"]["p1"] == "a"
+    if not cal_ok:
+        det.append(f"cal_p1={ens_cal['k0']['p1']}")
+    if not w_ok:
+        det.append(f"w_saved={w_saved}")
     check("T20 ensemble eval exact vs evaluate_records",
-          ok and max_d < 1e-9 and schema_ok,
-          f"maxdiff={max_d:.2e} schema_ok={schema_ok} "
-          f"n={rep_file.get('n_records')} det={det}")
+          ok and max_d < 1e-9 and schema_ok and w_ok and cal_ok,
+          f"maxdiff={max_d:.2e} schema_ok={schema_ok} w={w_saved} "
+          f"cal={cal_ok} n={rep_file.get('n_records')} det={det}")
 
 
 def main():

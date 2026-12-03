@@ -152,8 +152,12 @@ SRC = "/content/task3_src"
 env = dict(os.environ); env["PYTHONUNBUFFERED"] = "1"
 cmd = [sys.executable, "-u", os.path.join(SRC, "v5", "test_v5_suite.py")]
 print("RUN:", " ".join(cmd), flush=True)
-r = subprocess.run(cmd, cwd="/content", env=env)
-assert r.returncode == 0, "test_v5_suite BELUM 20/20 PASS — abort sebelum training!"
+proc = subprocess.Popen(cmd, cwd="/content", env=env, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True, bufsize=1)
+for line in proc.stdout:
+    print(line, end="", flush=True)
+rc = proc.wait()
+assert rc == 0, f"test_v5_suite BELUM 20/20 PASS (rc={rc}) — abort sebelum training!"
 print("test_v5_suite: ALL CHECKS PASS")
 ''')
 
@@ -213,16 +217,25 @@ cmd = [sys.executable, "-u", infer_py,
        "--n-perms", "8",
        "--shard-idx", "0", "--num-shards", "1",
        "--work-dir", WORK,
-       "--data-dir", "/content/task3_data",
-       "--out", _mp, "--out-probs", _pp]
-print("RUN eval-val:", " ".join(cmd), flush=True)
+       "--data-dir", "/content/task3_data"]
+print("RUN eval-val shard:", " ".join(cmd), flush=True)
 p1 = subprocess.Popen(cmd, cwd="/content", env=env, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT, text=True, bufsize=1)
 for line in p1.stdout:
     print(line, end="", flush=True)
-assert p1.wait() == 0, "eval-val failed"
-if os.path.exists(_mp):
-    print("VAL METRICS:", open(_mp).read()[:4000])
+assert p1.wait() == 0, "eval-val shard failed"
+merge_eval = [sys.executable, "-u", infer_py,
+              "--merge-shards", WORK, "--eval-val",
+              "--out", _mp, "--out-probs", _pp,
+              "--data-dir", "/content/task3_data"]
+print("RUN merge eval-val:", " ".join(merge_eval), flush=True)
+pm1 = subprocess.Popen(merge_eval, cwd="/content", env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True, bufsize=1)
+for line in pm1.stdout:
+    print(line, end="", flush=True)
+assert pm1.wait() == 0, "merge eval-val failed"
+assert os.path.exists(_mp) and os.path.exists(_pp), "eval-val output files missing after merge!"
+print("VAL METRICS:", open(_mp).read()[:4000])
 
 # ---- predict-test ----
 for f in glob.glob(os.path.join(WORK, "shard_*_test.json")):
@@ -235,14 +248,24 @@ cmd = [sys.executable, "-u", infer_py,
        "--n-perms", "8",
        "--shard-idx", "0", "--num-shards", "1",
        "--work-dir", WORK,
-       "--data-dir", "/content/task3_data",
-       "--out", _csv, "--out-probs", _tp]
-print("RUN predict-test:", " ".join(cmd), flush=True)
+       "--data-dir", "/content/task3_data"]
+print("RUN predict-test shard:", " ".join(cmd), flush=True)
 p2 = subprocess.Popen(cmd, cwd="/content", env=env, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT, text=True, bufsize=1)
 for line in p2.stdout:
     print(line, end="", flush=True)
-assert p2.wait() == 0, "predict-test failed"
+assert p2.wait() == 0, "predict-test shard failed"
+merge_test = [sys.executable, "-u", infer_py,
+              "--merge-shards", WORK, "--predict-test",
+              "--out", _csv, "--out-probs", _tp,
+              "--data-dir", "/content/task3_data"]
+print("RUN merge predict-test:", " ".join(merge_test), flush=True)
+pm2 = subprocess.Popen(merge_test, cwd="/content", env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True, bufsize=1)
+for line in pm2.stdout:
+    print(line, end="", flush=True)
+assert pm2.wait() == 0, "merge predict-test failed"
+assert os.path.exists(_csv) and os.path.exists(_tp), "predict-test output files missing after merge!"
 
 import hashlib, pandas as _pd
 _sha = hashlib.sha256(open(_csv, 'rb').read()).hexdigest()
@@ -288,38 +311,50 @@ print("v4_base val:", V4_MET)
 print("v5_chain val:", V5_MET)
 
 if have_v4 and have_v5:
+    import hashlib, pandas as _pd
     env = dict(os.environ); env["PYTHONUNBUFFERED"] = "1"
     ens_val = os.path.join(V5_DIR, "val_probs_v4_v5_ensemble.json")
     ens_met = os.path.join(V5_DIR, "val_metrics_v4_v5_ensemble.json")
-    # sweep weights on val -> picks best exact composite
+    # sweep weights on val -> picks best exact composite (live stdout)
     cmd = [sys.executable, "-u", infer_py,
            "--ensemble-probs", V4_VAL, V5_VAL,
            "--eval-val", "--sweep-weights",
            "--out", ens_met, "--out-probs", ens_val,
            "--data-dir", "/content/task3_data"]
     print("RUN sweep+eval:", " ".join(cmd), flush=True)
-    r = subprocess.run(cmd, cwd="/content", env=env)
-    assert r.returncode == 0, "ensemble eval-val sweep failed"
-    ENS_MET = _metrics(ens_met)
+    ps = subprocess.Popen(cmd, cwd="/content", env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in ps.stdout:
+        print(line, end="", flush=True)
+    assert ps.wait() == 0, "ensemble eval-val sweep failed"
+    ens_d = json.load(open(ens_met))
+    assert "weights" in ens_d, f"weights key missing in {ens_met}"
+    best_w = ens_d["weights"]
+    print("BEST WEIGHTS (v4, v5):", best_w, flush=True)
+    ENS_MET = {k: ens_d.get(k) for k in ("composite", "acc1", "acc2")}
     print("ENSEMBLE val (best w):", ENS_MET)
 
-    # test probs ensemble with best weights found in metrics file
-    best_w = None
-    try:
-        d = json.load(open(ens_met))
-        best_w = d.get("weights") or d.get("best_weights")
-    except Exception:
-        pass
-    w = best_w if best_w else [0.5, 0.5]
+    ens_csv = os.path.join(V5_DIR, "sub_v4_v5_ensemble.csv")
+    ens_tp = os.path.join(V5_DIR, "test_probs_v4_v5_ensemble.json")
     cmd = [sys.executable, "-u", infer_py,
            "--ensemble-probs", V4_TST, V5_TST,
-           "--ensemble-weights", *[str(x) for x in w],
+           "--ensemble-weights", *[str(x) for x in best_w],
            "--predict-test",
-           "--out", os.path.join(V5_DIR, "sub_v4_v5_ensemble.csv"),
-           "--out-probs", os.path.join(V5_DIR, "test_probs_v4_v5_ensemble.json"),
+           "--out", ens_csv,
+           "--out-probs", ens_tp,
            "--data-dir", "/content/task3_data"]
     print("RUN test ensemble:", " ".join(cmd), flush=True)
-    subprocess.run(cmd, check=True, cwd="/content", env=env)
+    pt = subprocess.Popen(cmd, cwd="/content", env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in pt.stdout:
+        print(line, end="", flush=True)
+    assert pt.wait() == 0, "test ensemble failed"
+    _sha = hashlib.sha256(open(ens_csv, "rb").read()).hexdigest()
+    _edf = _pd.read_csv(ens_csv)
+    _ediff = (_edf["pred_1"] != _edf["pred_2"]).mean()
+    print("ensemble submission ->", ens_csv)
+    print("SHA256:", _sha, "| rows:", len(_edf),
+          "| pred1!=pred2 rate:", round(float(_ediff), 4))
     print("SIDE-BY-SIDE val composite: v4=", V4_MET.get("composite"),
           " v5=", V5_MET.get("composite"),
           " ensemble=", ENS_MET.get("composite"))
@@ -479,20 +514,11 @@ print("submission -> /kaggle/working/submission.csv")
 
 KAGGLE_CELLS.append(r'''# Kaggle Cell 5 (opsional) — ensemble v4_base + v5_chain -> submission_ens.csv
 # Hanya jalan bila user attach dataset v4 (val/test probs v4_base_s42).
-import os, sys, subprocess
+import os, sys, json, subprocess
 if V4_VAL_P and V4_TST_P and os.path.exists("/kaggle/working/test_probs_v5.json"):
     infer_py = "/kaggle/working/task3_src/v5/infer_v5.py"
-    cmd = [sys.executable, "-u", infer_py,
-           "--ensemble-probs", V4_TST_P[0], "/kaggle/working/test_probs_v5.json",
-           "--ensemble-weights", "0.5", "0.5",
-           "--predict-test",
-           "--out", "/kaggle/working/submission_ens.csv",
-           "--out-probs", "/kaggle/working/test_probs_ens.json",
-           "--data-dir", os.environ.get("TASK3_DATA_DIR", "")]
-    print("RUN ensemble:", " ".join(cmd), flush=True)
-    subprocess.run(cmd, check=True, cwd="/kaggle/working")
-    # sweep bobot di val dulu untuk referensi (opsional, cetak saja)
-    if V4_VAL_P and os.path.exists("/kaggle/working/val_probs_v5.json"):
+    best_w = [0.5, 0.5]
+    if os.path.exists("/kaggle/working/val_probs_v5.json"):
         cmd2 = [sys.executable, "-u", infer_py,
                 "--ensemble-probs", V4_VAL_P[0], "/kaggle/working/val_probs_v5.json",
                 "--eval-val", "--sweep-weights",
@@ -501,6 +527,18 @@ if V4_VAL_P and V4_TST_P and os.path.exists("/kaggle/working/test_probs_v5.json"
                 "--data-dir", os.environ.get("TASK3_DATA_DIR", "")]
         print("RUN val sweep:", " ".join(cmd2), flush=True)
         subprocess.run(cmd2, check=True, cwd="/kaggle/working")
+        ens_m = json.load(open("/kaggle/working/val_metrics_ens.json"))
+        best_w = ens_m.get("weights", [0.5, 0.5])
+        print("BEST WEIGHTS:", best_w, "| composite:", ens_m.get("composite"), flush=True)
+    cmd = [sys.executable, "-u", infer_py,
+           "--ensemble-probs", V4_TST_P[0], "/kaggle/working/test_probs_v5.json",
+           "--ensemble-weights", *[str(x) for x in best_w],
+           "--predict-test",
+           "--out", "/kaggle/working/submission_ens.csv",
+           "--out-probs", "/kaggle/working/test_probs_ens.json",
+           "--data-dir", os.environ.get("TASK3_DATA_DIR", "")]
+    print("RUN ensemble:", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True, cwd="/kaggle/working")
 else:
     print("ensemble dilewati — butuh val_probs_v4_base_s42.json + test_probs_v4_base_s42.json di input")
 ''')
