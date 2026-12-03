@@ -2,13 +2,20 @@
 # DATA KOMPETISI (DILARANG DIBAGIKAN/DIPUBLIKASIKAN - lihat rules)
 Task-1-Datavidia-11.0/
 task-1-datavidia-11-0*
+Task-2/
 Task-2-Datavidia-11.0/
 task-2-datavidia-11-0*
 Task-3/
 Task-3-Datavidia-11.0/
 task-3-datavidia-11-0*
+Task-4/
+Task-4-Datavidia-11.0/
+task-4-datavidia-11-0*
 Fenomena/
 data/
+
+# ------------------------------------------------------------
+# Dataset tabular / binary / arsip berat
 *.csv
 *.tsv
 *.parquet
@@ -28,6 +35,7 @@ data/
 *.sqlite
 *.db
 
+# ------------------------------------------------------------
 # Kredensial / secrets
 kaggle.json
 .kaggle/
@@ -36,6 +44,8 @@ kaggle.json
 !.env.example
 *.pem
 *.key
+
+# ------------------------------------------------------------
 # Model & artefak berat
 # (file model final untuk dikumpulkan: tambahkan manual dengan `git add -f`
 #  atau simpan di luar repo, jika ukurannya kecil)
@@ -54,6 +64,15 @@ kaggle.json
 *.ubj
 *.safetensors
 *.ckpt
+
+# Dump probabilitas inferensi besar (metrics JSON tetap trackable)
+val_probs*.json
+test_probs*.json
+
+# Artefak sharded inference Kaggle/Colab
+shards_*/
+
+# ------------------------------------------------------------
 # Log & tracking eksperimen
 catboost_info/
 lightning_logs/
@@ -62,6 +81,8 @@ wandb/
 runs/
 optuna*.db
 *.log
+
+# ------------------------------------------------------------
 # Python
 __pycache__/
 *.py[cod]
@@ -79,26 +100,37 @@ wheels/
 .ruff_cache/
 .coverage
 htmlcov/
+
+# ------------------------------------------------------------
 # Virtual environments
 venv/
 .venv/
 env/
 ENV/
+
+# ------------------------------------------------------------
 # Jupyter
 .ipynb_checkpoints/
 */.ipynb_checkpoints/*
-# IDE / editor
+
+# ------------------------------------------------------------
+# IDE / editor / workspace agent
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
+.devin/
+
+# ------------------------------------------------------------
 # OS
 .DS_Store
 Thumbs.db
 desktop.ini
 $RECYCLE.BIN/
-# Cache fitur & paket lokal model berat
+
+# ------------------------------------------------------------
+# Cache fitur & paket lokal model berat (per tim/task)
 ghani/task1/cache/
 ghani/task1/models/
 ghani/task1/pengumpulan_panitia/models_v8/
@@ -106,15 +138,17 @@ ghani/task2/cache/
 ghani/task2/models/
 ghani/task3/cache/
 ghani/task3/models/
+ghani/task4/cache/
+ghani/task4/models/
+pitri/task3/models/
+pitri/task3/cache/
+submissions/
 
+# ------------------------------------------------------------
 # Catatan pribadi & aturan model Antigravity lokal (tidak di-push ke repo tim)
 GEMINI.md
 ghani/CATATAN-MODEL-AGENT.md
 
+# ------------------------------------------------------------
 # Komunikasi & handoff Planner <-> Devin (tidak di-push ke GitHub)
 devin/
-
-pitri/task3/models/
-pitri/task3/cache/
-submissions/
-task-3-datavidia-11-0/
