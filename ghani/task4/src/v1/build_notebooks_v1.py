@@ -115,38 +115,35 @@ import torch; print('torch', torch.__version__,
     cells.append(_code("""# Cell 3 — verification gate (abort on any failure)
 import subprocess, sys, os
 os.environ.setdefault('TASK4_DATA_DIR', DATA_DIR)
-r1 = subprocess.run([sys.executable,
-    'ghani/task4/src/v0/test_task4_common.py'],
-    capture_output=True, text=True)
-print(r1.stdout[-3000:]); print(r1.stderr[-1500:])
-assert r1.returncode == 0, 'test_task4_common FAILED'
-r2 = subprocess.run([sys.executable,
-    'ghani/task4/src/v1/test_v1_suite.py'],
-    capture_output=True, text=True)
-print(r2.stdout[-4000:]); print(r2.stderr[-1500:])
-assert r2.returncode == 0, 'test_v1_suite FAILED'
+def run_live(cmd):
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in p.stdout:
+        print(line, end='', flush=True)
+    return p.wait()
+assert run_live([sys.executable, '-u',
+    'ghani/task4/src/v0/test_task4_common.py']) == 0, 'test_task4_common FAILED'
+assert run_live([sys.executable, '-u',
+    'ghani/task4/src/v1/test_v1_suite.py']) == 0, 'test_v1_suite FAILED'
 print('ALL TESTS PASS — proceeding to cache + training')"""))
 
     cells.append(_code("""# Cell 4 — build compressed aspect-preserving cache (~5 min)
 import subprocess, sys, os
 CACHE_DIR = '/kaggle/working/cache_v1_1280'
-r = subprocess.run([sys.executable,
+assert run_live([sys.executable, '-u',
     'ghani/task4/src/v1/cache_v1.py',
     '--data-dir', DATA_DIR, '--out-dir', CACHE_DIR,
-    '--max-side', '1280', '--workers', '8'],
-    capture_output=True, text=True)
-print(r.stdout[-3000:]); print(r.stderr[-1500:])
-assert r.returncode == 0, 'cache build FAILED'
+    '--max-side', '1280', '--workers', '8']) == 0, 'cache build FAILED'
 print('cache ready ->', CACHE_DIR)"""))
 
     cells.append(_code("""# Cell 5 — parallel 2xT4 fold training
 import subprocess, sys, os, pathlib, time
-FOLDS = [0, 1, 2, 3, 4]          # day-1 quick option: [0, 1]
+FOLDS = [0, 1]                   # Day-1 quick 2-fold (~1.2h on 2xT4). Full 5-fold: [0, 1, 2, 3, 4]
 EPOCHS = 40
 IMG_SIZE = 896
 MAX_TRAIN_HOURS = 3.3            # per-fold wall-clock guard
 OUT_DIR = '/kaggle/working/models_v1'
-cmd = [sys.executable,
+cmd = [sys.executable, '-u',
        'ghani/task4/src/v1/train_v1.py',
        '--folds'] + [str(f) for f in FOLDS] + [
        '--parallel-gpus', '--n-gpus', '2',
@@ -159,9 +156,7 @@ cmd = [sys.executable,
        '--out-dir', OUT_DIR]
 print('RUN:', ' '.join(cmd))
 t0 = time.time()
-p = subprocess.Popen(cmd, stdout=sys.stdout, stderr=subprocess.STDOUT,
-                     text=True)
-rc = p.wait()
+rc = run_live(cmd)
 print('train rc =', rc, 'elapsed', round(time.time()-t0, 1), 's')
 assert rc == 0, 'training FAILED'"""))
 
@@ -169,29 +164,35 @@ assert rc == 0, 'training FAILED'"""))
 import subprocess, sys, os, pathlib, shutil, zipfile
 RES_DIR = '/kaggle/working/results_v1'
 # OOF sweep across trained folds
-r = subprocess.run([sys.executable,
+assert run_live([sys.executable, '-u',
     'ghani/task4/src/v1/infer_v1.py', '--tune-oof',
     '--folds'] + [str(f) for f in FOLDS] + [
+    '--tta-mode', 'rot4',
     '--ckpt-dir', OUT_DIR, '--data-dir', DATA_DIR,
     '--cache-dir', CACHE_DIR, '--out-dir', RES_DIR,
-    '--img-size', '896'],
-    capture_output=True, text=True)
-print(r.stdout[-4000:]); print(r.stderr[-2000:])
-assert r.returncode == 0, 'OOF tuning FAILED'
+    '--img-size', '896']) == 0, 'OOF tuning FAILED'
 # test prediction (all folds x TTA consensus)
-r = subprocess.run([sys.executable,
+assert run_live([sys.executable, '-u',
     'ghani/task4/src/v1/infer_v1.py', '--predict-test',
     '--folds'] + [str(f) for f in FOLDS] + [
+    '--tta-mode', 'rot4',
+    '--postproc', os.path.join(RES_DIR, 'postproc_v1.json'),
     '--ckpt-dir', OUT_DIR, '--data-dir', DATA_DIR,
-    '--out-dir', RES_DIR, '--img-size', '896'],
-    capture_output=True, text=True)
-print(r.stdout[-4000:]); print(r.stderr[-2000:])
-assert r.returncode == 0, 'test prediction FAILED'
-# persist weights + oof + postproc as a dataset-ready zip
+    '--out-dir', RES_DIR, '--img-size', '896']) == 0, 'test prediction FAILED'
+sub_v1 = os.path.join(RES_DIR, 'submission_v1.csv')
+if os.path.exists(sub_v1):
+    shutil.copy(sub_v1, '/kaggle/working/submission.csv')
+    print('submission -> /kaggle/working/submission.csv')
+# persist best weights (fallback last only if best missing) + oof + postproc
 zip_path = '/kaggle/working/v1_artifacts.zip'
 with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
-    for p in pathlib.Path(OUT_DIR).rglob('*.pt'):
-        z.write(p, p.relative_to(OUT_DIR).as_posix())
+    for f in FOLDS:
+        fdir = pathlib.Path(OUT_DIR) / f'fold{f}'
+        best_p = fdir / f'best_v1_fold{f}.pt'
+        last_p = fdir / f'last_v1_fold{f}.pt'
+        chosen_p = best_p if best_p.exists() else (last_p if last_p.exists() else None)
+        if chosen_p is not None:
+            z.write(chosen_p, chosen_p.relative_to(OUT_DIR).as_posix())
     for p in pathlib.Path(OUT_DIR).rglob('hf_config_*/config.json'):
         z.write(p, ('hf_config/' + p.parent.name + '/config.json'))
     for name in ('postproc_v1.json', 'oof_metrics.json',
@@ -199,9 +200,8 @@ with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
         fp = pathlib.Path(RES_DIR) / name
         if fp.exists():
             z.write(fp, name)
-    fp = pathlib.Path(RES_DIR) / 'submission_v1.csv'
-    if fp.exists():
-        z.write(fp, 'submission_v1.csv')
+    if os.path.exists(sub_v1):
+        z.write(sub_v1, 'submission_v1.csv')
 print('artifacts ->', zip_path)"""))
 
     nb = {"cells": cells, "metadata": {
@@ -233,9 +233,12 @@ print(subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total',
 CKPT_DIRS, RES_DIRS, DATA_DIR = [], [], None
 for p in pathlib.Path('/kaggle/input').rglob('*'):
     if p.is_dir() and any(p.glob('best_v1_fold*.pt')):
-        CKPT_DIRS.append(p)
+        root_d = p.parent if p.name.startswith('fold') else p
+        if root_d not in CKPT_DIRS:
+            CKPT_DIRS.append(root_d)
     if p.is_file() and p.name == 'postproc_v1.json':
-        RES_DIRS.append(p.parent)
+        if p.parent not in RES_DIRS:
+            RES_DIRS.append(p.parent)
 for p in pathlib.Path('/kaggle/input').rglob('annotation.csv'):
     d = p.parent.parent if p.parent.name == 'train' else p.parent
     if (d/'train'/'images').exists() or (d/'images').exists():
@@ -249,11 +252,11 @@ assert CKPT_DIRS and DATA_DIR, 'fold checkpoints or dataset not found'"""))
 
     cells.append(_code("""# Cell 2 — locate ckpts + postproc, run OOF eval (optional)
 import pathlib, json
-# flatten: pick the dir containing the most fold ckpts
+# pick dir containing the most fold ckpts (root holding fold0..foldK or flat)
 best = max(CKPT_DIRS, key=lambda d: len(list(d.rglob('best_v1_fold*.pt'))))
 CKPT_DIR = str(best)
-folds = sorted(int(p.stem.split('fold')[-1])
-               for p in pathlib.Path(CKPT_DIR).rglob('best_v1_fold*.pt'))
+folds = sorted({int(p.stem.split('fold')[-1])
+                for p in pathlib.Path(CKPT_DIR).rglob('best_v1_fold*.pt')})
 print('CKPT_DIR =', CKPT_DIR, 'folds =', folds)
 PP = None
 for d in RES_DIRS:
@@ -268,7 +271,7 @@ print('postproc =', PP)
 EVAL_OOF = False
 if EVAL_OOF and PP:
     import subprocess, sys
-    r = subprocess.run([sys.executable,
+    r = subprocess.run([sys.executable, '-u',
         'ghani/task4/src/v1/infer_v1.py', '--tune-oof',
         '--folds'] + [str(f) for f in folds] + [
         '--ckpt-dir', CKPT_DIR, '--data-dir', DATA_DIR,
@@ -277,22 +280,25 @@ if EVAL_OOF and PP:
     print(r.stdout[-2000:])"""))
 
     cells.append(_code("""# Cell 3 — predict 401 test images (offline ckpts, TTA+WBF)
-import subprocess, sys, os
+import subprocess, sys, os, shutil
 RES_DIR = '/kaggle/working/results_v1_infer'
-cmd = [sys.executable,
+cmd = [sys.executable, '-u',
        'ghani/task4/src/v1/infer_v1.py', '--predict-test',
        '--folds'] + [str(f) for f in folds] + [
        '--ckpt-dir', CKPT_DIR, '--data-dir', DATA_DIR,
        '--out-dir', RES_DIR, '--img-size', '896']
 if PP:
     cmd += ['--postproc', PP]
+else:
+    cmd += ['--tta-mode', 'rot4']
 print('RUN:', ' '.join(cmd))
-r = subprocess.run(cmd, capture_output=True, text=True)
-print(r.stdout[-5000:]); print(r.stderr[-2000:])
-assert r.returncode == 0, 'inference FAILED'
+p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                     stderr=subprocess.STDOUT, text=True, bufsize=1)
+for line in p.stdout:
+    print(line, end='', flush=True)
+assert p.wait() == 0, 'inference FAILED'
 sub = os.path.join(RES_DIR, 'submission_v1.csv')
 assert os.path.exists(sub), 'submission_v1.csv missing'
-import shutil
 shutil.copy(sub, '/kaggle/working/submission.csv')
 print('submission -> /kaggle/working/submission.csv')"""))
 

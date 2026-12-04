@@ -22,9 +22,11 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 
@@ -104,6 +106,18 @@ def build_model_from_ckpt(ckpt_path):
     return model, proc, ck
 
 
+def split_param_groups(model):
+    """Split trainable params into Swin backbone encoder vs head/decoder."""
+    bb, head = [], []
+    for n, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        (bb if "pixel_level_module.encoder" in n else head).append(p)
+    assert len(bb) > 0 and len(head) > 0, (
+        f"param group split failed: bb={len(bb)} head={len(head)}")
+    return bb, head
+
+
 # ---------------------------------------------------------------- data
 def make_datasets(args, folds, fold_idx):
     from common.splits import train_val_ids
@@ -164,28 +178,46 @@ def _predict_panoptic(model, proc, pixel_values, target_hw):
     """One image -> list of pred segment dicts at native (H,W)."""
     import torch
     amp = pixel_values.is_cuda
+    T_h, T_w = int(pixel_values.shape[-2]), int(pixel_values.shape[-1])
+    H0, W0 = int(target_hw[0]), int(target_hw[1])
     with torch.autocast(device_type="cuda" if amp else "cpu",
                         dtype=torch.float16, enabled=amp):
         out = model(pixel_values=pixel_values,
                     pixel_mask=torch.ones(
-                        pixel_values.shape[0],
-                        *pixel_values.shape[-2:],
+                        pixel_values.shape[0], T_h, T_w,
                         device=pixel_values.device))
     res = proc.post_process_panoptic_segmentation(
-        out, target_sizes=[target_hw])[0]
-    seg_map = res["segmentation"].cpu().numpy()
-    H, W = seg_map.shape
+        out, target_sizes=[(T_h, T_w)])[0]
+    seg_map = res["segmentation"].cpu().numpy().astype(np.int32)
+    fit = min(T_h / max(1, H0), T_w / max(1, W0))
+    nH = max(1, min(T_h, int(round(H0 * fit))))
+    nW = max(1, min(T_w, int(round(W0 * fit))))
+    y0 = max(0, (T_h - nH) // 2)
+    x0 = max(0, (T_w - nW) // 2)
+    seg_crop = seg_map[y0:y0 + nH, x0:x0 + nW]
+    if (nH, nW) != (H0, W0):
+        seg_nat = cv2.resize(seg_crop, (W0, H0),
+                             interpolation=cv2.INTER_NEAREST)
+    else:
+        seg_nat = seg_crop
+
     segs = []
+    stuff_mask = None
     for info in res["segments_info"]:
         sid = int(info["id"])
         hf_id = int(info["category_id"])
         comp_cat = HF_TO_CAT.get(hf_id)
         if comp_cat is None:
             continue
-        mask = (seg_map == sid)
+        mask = (seg_nat == sid)
         if not mask.any():
             continue
-        segs.append({"category_id": comp_cat, "mask": mask.astype(bool)})
+        if comp_cat == 1:
+            stuff_mask = mask if stuff_mask is None else (stuff_mask | mask)
+        else:
+            segs.append({"category_id": comp_cat, "mask": mask.astype(bool)})
+    if stuff_mask is not None and stuff_mask.any():
+        segs.append({"category_id": 1, "mask": stuff_mask.astype(bool)})
     return segs
 
 
@@ -264,15 +296,11 @@ def train_one_fold(args, fold_idx, folds):
     dl = DataLoader(tr_ds, batch_size=args.batch_size, shuffle=True,
                     num_workers=args.workers, collate_fn=collate_v1,
                     pin_memory=(device.type == "cuda"),
-                    persistent_workers=args.workers > 0,
+                    persistent_workers=False,
                     drop_last=False)
 
     # ---- param groups: backbone vs head -------------------------------
-    bb, head = [], []
-    for n, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        (bb if n.startswith("model.backbone") else head).append(p)
+    bb, head = split_param_groups(model)
     log(f"fold {fold_idx}: backbone params={sum(p.numel() for p in bb)/1e6:.1f}M "
         f"head params={sum(p.numel() for p in head)/1e6:.1f}M")
     opt = torch.optim.AdamW(
@@ -293,7 +321,10 @@ def train_one_fold(args, fold_idx, folds):
         return args.min_lr_frac + (1 - args.min_lr_frac) * \
             0.5 * (1 + np.cos(np.pi * min(1.0, t)))
 
-    scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda"))
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    except Exception:
+        scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda"))
     best_pq = -1.0
     step = 0
     t0 = time.time()
@@ -378,25 +409,46 @@ def _save_ckpt(model, path, fold_idx, epoch, pq, tag="best"):
 
 # ---------------------------------------------------------------- parallel
 def run_parallel(args):
-    """Spawn one subprocess per fold, each pinned to its own GPU."""
-    folds = args.folds
-    procs = []
-    logs = []
-    for i, f in enumerate(folds):
-        env = dict(os.environ)
-        env["CUDA_VISIBLE_DEVICES"] = str(i % max(1, args.n_gpus))
-        cmd = [sys.executable, str(Path(__file__).resolve()),
-               "--fold", str(f)] + _forward_args(args)
-        lf = open(Path(args.out_dir) / f"fold{f}.log", "w",
-                  encoding="utf-8")
-        logs.append(lf)
-        procs.append(subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT,
-                                      env=env))
-        log(f"spawned fold {f} pid={procs[-1].pid} -> fold{f}.log")
-    rcs = [p.wait() for p in procs]
-    for lf in logs:
-        lf.close()
-    bad = [(f, rc) for f, rc in zip(folds, rcs) if rc != 0]
+    """Spawn folds in sequential waves of n_gpus, one fold per GPU, with live stdout."""
+    folds = list(args.folds)
+    n_gpus = max(1, int(args.n_gpus))
+    bad = []
+    for ws in range(0, len(folds), n_gpus):
+        wave = folds[ws:ws + n_gpus]
+        procs, threads, logs = [], [], []
+        for wi, f in enumerate(wave):
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = str(wi)
+            cmd = [sys.executable, "-u", str(Path(__file__).resolve()),
+                   "--fold", str(f)] + _forward_args(args)
+            lf = open(Path(args.out_dir) / f"fold{f}.log", "w",
+                      encoding="utf-8")
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True,
+                                 bufsize=1, env=env)
+
+            def _pump(proc=p, fid=f, fp=lf):
+                if proc.stdout is None:
+                    return
+                for line in proc.stdout:
+                    fp.write(line)
+                    fp.flush()
+                    print(f"[fold{fid}] {line}", end="", flush=True)
+
+            t = threading.Thread(target=_pump, daemon=True)
+            t.start()
+            procs.append((f, p))
+            threads.append(t)
+            logs.append(lf)
+            log(f"spawned fold {f} on GPU {wi} pid={p.pid} -> fold{f}.log")
+        for f, p in procs:
+            rc = p.wait()
+            if rc != 0:
+                bad.append((f, rc))
+        for t in threads:
+            t.join(timeout=5)
+        for lf in logs:
+            lf.close()
     if bad:
         log(f"PARALLEL FOLDS FAILED: {bad}")
         return 1
@@ -408,8 +460,7 @@ def _forward_args(args):
     """Rebuild CLI args for a single-fold subprocess."""
     out = []
     for k, v in vars(args).items():
-        if k in ("folds", "fold", "parallel_gpus", "n_gpus",
-                 "folds_json"):
+        if k in ("folds", "fold", "parallel_gpus", "n_gpus"):
             continue
         flag = "--" + k.replace("_", "-")
         if isinstance(v, bool):
@@ -465,15 +516,14 @@ def main():
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
     if args.parallel_gpus and args.folds and len(args.folds) > 1:
         return run_parallel(args)
-    fold_idx = args.fold if args.fold is not None else 0
-    folds_arg = args.folds or [fold_idx]
-    # single-fold run uses provided --folds list only for split lookup
+    fold_list = [args.fold] if args.fold is not None else (args.folds or [0])
     from common.splits import load_or_create_splits
     folds = load_or_create_splits(seed=args.split_seed)
     if args.folds_json:
         folds = {k: int(v) for k, v in
                  json.loads(Path(args.folds_json).read_text())["folds"].items()}
-    train_one_fold(args, fold_idx, folds)
+    for f in fold_list:
+        train_one_fold(args, f, folds)
     return 0
 
 

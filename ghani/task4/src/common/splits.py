@@ -245,6 +245,6 @@ def fold_image_ids(folds, fold_idx):
 
 
 def train_val_ids(folds, fold_idx):
-    tr = fold_image_ids(folds, fold_idx)
-    va = [i for i in sorted(folds) if folds[i] != fold_idx]
+    tr = [i for i in sorted(folds) if folds[i] != fold_idx]
+    va = fold_image_ids(folds, fold_idx)
     return tr, va

@@ -40,7 +40,7 @@ from v1 import HF_TO_CAT, CAT_TO_HF, MODEL_ID            # noqa: E402
 from v1.dataset_v1 import load_gt_map, default_cache_dir, default_data_dir  # noqa: E402
 from v1.train_v1 import build_model_from_ckpt             # noqa: E402
 from common.splits import load_or_create_splits, train_val_ids  # noqa: E402
-from common.rle import encode_rle                        # noqa: E402
+from common.rle import encode_rle, decode_rle             # noqa: E402
 
 IMAGE_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 IMAGE_STD = np.array([0.229, 0.224, 0.225], np.float32)
@@ -73,6 +73,51 @@ def d4_invert(mask, variant, out_hw):
 
 
 D4_VARIANTS = [(k, f) for k in range(4) for f in (0, 1)]
+TTA_MODES = {
+    "none": [(0, 0)],
+    "flip": [(0, 0), (0, 1)],
+    "rot4": [(0, 0), (1, 0), (2, 0), (3, 0)],
+    "d4": D4_VARIANTS,
+}
+
+
+def _work_hw(orig_hw, work_max_side=512):
+    H0, W0 = int(orig_hw[0]), int(orig_hw[1])
+    if work_max_side is None or max(H0, W0) <= work_max_side:
+        return H0, W0
+    sc = work_max_side / max(H0, W0)
+    return max(1, int(round(H0 * sc))), max(1, int(round(W0 * sc)))
+
+
+def _find_fold_ckpt(ckpt_dir, fold_idx):
+    base = Path(ckpt_dir)
+    names = (
+        f"best_v1_fold{fold_idx}.pt",
+        f"last_v1_fold{fold_idx}.pt",
+        "best_v1_fold.pt",
+        "last_v1_fold.pt",
+    )
+    for d in (base / f"fold{fold_idx}", base):
+        for name in names[:2] if d == base else names:
+            p = d / name
+            if p.exists():
+                return p
+    for pat in (f"best_v1_fold{fold_idx}.pt", f"last_v1_fold{fold_idx}.pt"):
+        hits = sorted(base.rglob(pat))
+        if hits:
+            return hits[0]
+    return None
+
+
+def _resolve_variants(args, post=None):
+    if not getattr(args, "tta", True):
+        return TTA_MODES["none"]
+    mode = getattr(args, "tta_mode", None)
+    if mode is None and post:
+        mode = post.get("tta_mode")
+    if not mode:
+        mode = "rot4"
+    return TTA_MODES.get(mode, TTA_MODES["rot4"])
 
 
 def letterbox_eval(img, T=896):
@@ -123,17 +168,19 @@ def _prep_tensor(canvas, device):
 @torch.no_grad()
 def extract_candidates(model, img_c, orig_hw, device, T=896,
                        variants=None, score_thr=0.05, mask_thr=0.35,
-                       topk=64, min_area_native=6):
-    """Run TTA views -> list of candidate segs at NATIVE (H0,W0).
+                       topk=200, min_area_native=6, work_max_side=512):
+    """Run TTA views -> list of candidate segs at compact working res.
 
-    Each candidate: {"cat": int (competition id), "mask": bool (H0,W0),
-                     "score": float, "view": int, "model": str}
+    Each candidate: {"cat": int, "mask": bool (Hw,Ww), "score": float,
+                     "view": int, "orig_hw": (H0,W0)}
     """
     import torch
     H0, W0 = int(orig_hw[0]), int(orig_hw[1])
     Hc, Wc = img_c.shape[:2]
+    Hw, Ww = _work_hw((H0, W0), work_max_side)
+    min_area_w = max(1, int(round(min_area_native * (Hw * Ww) / max(1, H0 * W0))))
     if variants is None:
-        variants = D4_VARIANTS
+        variants = TTA_MODES["rot4"]
     cands = []
     amp = device.type == "cuda"
     for vi, var in enumerate(variants):
@@ -183,27 +230,30 @@ def extract_candidates(model, img_c, orig_hw, device, T=896,
             score = cprob * float(crop[mvar].mean())
             if score < score_thr:
                 continue
-            minv = d4_invert(mvar.astype(np.uint8), var,
-                             (Hc, Wc)).astype(bool)
-            if (Hc, Wc) == (H0, W0):
-                mnat = minv
+            minv = d4_invert(mvar.astype(np.uint8), var, (Hc, Wc))
+            if minv.shape[:2] == (Hw, Ww):
+                mwork = minv.astype(bool)
             else:
-                mnat = cv2.resize(minv.astype(np.uint8), (W0, H0),
-                                  interpolation=cv2.INTER_NEAREST
-                                  ).astype(bool)
-            area = int(mnat.sum())
-            if area < min_area_native:
+                mwork = cv2.resize(minv.astype(np.uint8), (Ww, Hw),
+                                   interpolation=cv2.INTER_NEAREST
+                                   ).astype(bool)
+            area = int(mwork.sum())
+            if area < min_area_w:
                 continue
-            cands.append({"cat": cat, "mask": mnat,
-                          "score": float(score), "view": vi})
+            cands.append({"cat": cat, "mask": mwork,
+                          "score": float(score), "view": vi,
+                          "orig_hw": (H0, W0)})
     return cands
 
 
 # ------------------------------------------------------------- consensus
-def _small_mask(mask, f=4):
+def _small_mask(mask, max_dim=128):
     h, w = mask.shape
-    return cv2.resize(mask.astype(np.uint8),
-                      (max(1, w // f), max(1, h // f)),
+    if max(h, w) <= max_dim:
+        return mask.astype(bool)
+    sc = max_dim / max(h, w)
+    nh, nw = max(1, int(round(h * sc))), max(1, int(round(w * sc)))
+    return cv2.resize(mask.astype(np.uint8), (nw, nh),
                       interpolation=cv2.INTER_NEAREST).astype(bool)
 
 
@@ -214,79 +264,232 @@ def _iou_small(a, b):
     return inter / int(np.count_nonzero(a | b))
 
 
-def mask_wbf(cands, score_thr=0.30, iou_thr=0.5, min_area=8,
-             max_segs=190):
-    """Cluster candidates (same cat, IoU>iou_thr on /4 masks), fuse by
-    score-weighted mask vote, then greedy zero-overlap paint with <=1
-    Stuff. Returns list of {"category_id","mask","score"}."""
-    cands = [c for c in cands
-             if c["score"] >= score_thr
-             and int(c["mask"].sum()) >= min_area]
-    if not cands:
-        return []
-    cands.sort(key=lambda c: -c["score"])
-    for c in cands:
-        c["small"] = _small_mask(c["mask"])
+def fuse_candidates_compact(cands, n_views=None, iou_thr=0.5, orig_hw=None):
+    """Cluster Thing candidates & pixel-merge Stuff at working resolution.
 
-    clusters = []                       # {cat, members:[cand]}
+    Returns lightweight dict (~200KB/img) holding RLE-encoded fused Things
+    and quantized uint8 Stuff probability map at working resolution.
+    """
+    if not cands:
+        hw = tuple(int(x) for x in orig_hw) if orig_hw else (0, 0)
+        return {"work_hw": hw, "orig_hw": hw, "stuff_u8": None, "things": []}
+
+    Hw, Ww = cands[0]["mask"].shape[:2]
+    if orig_hw is not None:
+        H0, W0 = int(orig_hw[0]), int(orig_hw[1])
+    else:
+        ohw = cands[0].get("orig_hw")
+        H0, W0 = (int(ohw[0]), int(ohw[1])) if ohw else (Hw, Ww)
+
+    stuff_acc = np.zeros((Hw, Ww), dtype=np.float32)
+    has_stuff = False
+    things = []
     for c in cands:
+        m = c["mask"]
+        if m.shape[:2] != (Hw, Ww):
+            m = cv2.resize(m.astype(np.uint8), (Ww, Hw),
+                           interpolation=cv2.INTER_NEAREST).astype(bool)
+        cat = int(c["cat"])
+        sc = float(c["score"])
+        if cat == 1:
+            has_stuff = True
+            if n_views is not None:
+                stuff_acc[m] += sc
+            else:
+                stuff_acc = np.maximum(
+                    stuff_acc, m.astype(np.float32) * sc)
+        elif cat in (2, 3, 4):
+            things.append({
+                "cat": cat, "mask": m, "score": sc,
+                "model": c.get("model"), "view": c.get("view"),
+                "small": _small_mask(m),
+            })
+
+    stuff_u8 = None
+    if has_stuff:
+        if n_views is not None:
+            stuff_prob = stuff_acc / float(max(1, n_views))
+        else:
+            stuff_prob = stuff_acc
+        stuff_prob = np.minimum(np.maximum(stuff_prob, 0.0), 1.0)
+        stuff_u8 = np.round(stuff_prob * 255.0).astype(np.uint8)
+
+    things.sort(key=lambda c: -c["score"])
+    clusters = []
+    for c in things:
+        vkey = (c["model"], c["view"]) if c["view"] is not None else None
         placed = False
         for cl in clusters:
             if cl["cat"] != c["cat"]:
                 continue
+            if vkey is not None and vkey in cl["views"]:
+                continue
             for m in cl["members"]:
                 if _iou_small(c["small"], m["small"]) > iou_thr:
                     cl["members"].append(c)
+                    if vkey is not None:
+                        cl["views"].add(vkey)
                     placed = True
                     break
             if placed:
                 break
         if not placed:
-            clusters.append({"cat": c["cat"], "members": [c]})
+            vset = {vkey} if vkey is not None else set()
+            clusters.append({"cat": c["cat"], "members": [c], "views": vset})
 
-    fused = []
+    fused_things = []
     for cl in clusters:
         mem = cl["members"]
-        # score-weighted vote on /4 masks (cheap), then upsample once
         w = np.array([m["score"] for m in mem], dtype=np.float64)
-        w /= w.sum()
-        s0 = mem[0]["small"]
-        sh, sw = s0.shape
-        acc = np.zeros((sh, sw), dtype=np.float32)
+        wsum = float(w.sum())
+        if wsum <= 0:
+            continue
+        w /= wsum
+        acc = np.zeros((Hw, Ww), dtype=np.float32)
         for wi, m in zip(w, mem):
-            acc += wi * m["small"]
-        fsmall = acc > 0.5
-        if not fsmall.any():
+            acc[m["mask"]] += float(wi)
+        fmask = acc > 0.5
+        if not fmask.any():
             continue
-        # upsample fused prob-map region to native via the member mask's
-        # native shape (all members share native shape)
-        Hn, Wn = mem[0]["mask"].shape
-        fmask = cv2.resize(acc.astype(np.float32), (Wn, Hn),
-                           interpolation=cv2.INTER_LINEAR) > 0.5
-        area = int(fmask.sum())
-        if area < min_area:
+        denom = float(max(1, n_views)) if n_views is not None else float(len(mem))
+        cons_score = min(1.0, sum(float(m["score"]) for m in mem) / denom)
+        fused_things.append({
+            "cat": int(cl["cat"]),
+            "score": float(cons_score),
+            "rle": encode_rle(fmask),
+        })
+    fused_things.sort(key=lambda s: -s["score"])
+    return {
+        "work_hw": (Hw, Ww),
+        "orig_hw": (H0, W0),
+        "stuff_u8": stuff_u8,
+        "things": fused_things,
+    }
+
+
+def _resolve_thresholds(score_thr=0.30, min_area=8, stuff_thr=None,
+                        class_score_thr=None, class_min_area=None):
+    st_thr = float(score_thr if stuff_thr is None else stuff_thr)
+    s_thr = {2: float(score_thr), 3: float(score_thr), 4: float(score_thr)}
+    if class_score_thr:
+        for k, v in class_score_thr.items():
+            s_thr[int(k)] = float(v)
+    a_thr = {1: int(min_area), 2: int(min_area),
+             3: int(min_area), 4: int(min_area)}
+    if class_min_area:
+        for k, v in class_min_area.items():
+            a_thr[int(k)] = int(v)
+    return st_thr, s_thr, a_thr
+
+
+def paint_from_fused(fused_obj, score_thr=0.30, min_area=8, max_segs=200,
+                     stuff_thr=None, class_score_thr=None,
+                     class_min_area=None):
+    """Paint Things (score desc) then Stuff on unclaimed pixels at working
+    res, and resize the single int32 label map ONCE to native (H0, W0)."""
+    Hw, Ww = fused_obj["work_hw"]
+    H0, W0 = fused_obj["orig_hw"]
+    if Hw == 0 or Ww == 0:
+        return np.zeros((0, 0), dtype=np.int32), {}
+
+    st_thr, s_thr, a_thr = _resolve_thresholds(
+        score_thr, min_area, stuff_thr, class_score_thr, class_min_area)
+    area_scale = (H0 * W0) / float(max(1, Hw * Ww))
+    pan_w = np.zeros((Hw, Ww), dtype=np.int32)
+    id_meta = {}
+    next_id = 1
+    has_stuff_u8 = fused_obj["stuff_u8"] is not None
+    max_things = max(0, max_segs - 1) if has_stuff_u8 else max_segs
+
+    things = sorted(fused_obj["things"], key=lambda s: -s["score"])
+    n_things = 0
+    for t in things:
+        if n_things >= max_things:
+            break
+        cat = int(t["cat"])
+        sc = float(t["score"])
+        if sc < s_thr.get(cat, score_thr):
             continue
-        fused.append({"cat": cl["cat"], "mask": fmask,
-                      "score": float(max(m["score"] for m in mem))})
-    fused.sort(key=lambda s: -s["score"])
+        fmask = decode_rle({"size": [Hw, Ww], "counts": t["rle"]})
+        keep = fmask & (pan_w == 0)
+        est_area = int(keep.sum()) * area_scale
+        # keep slight margin (0.8x) at working res; final exact area check runs at native res
+        if est_area < 0.8 * a_thr.get(cat, min_area) or not keep.any():
+            continue
+        pan_w[keep] = next_id
+        id_meta[next_id] = (cat, sc)
+        next_id += 1
+        n_things += 1
 
-    # <=1 Stuff: keep only the best cat-1 fused seg
-    stuff = [s for s in fused if s["cat"] == 1]
-    if len(stuff) > 1:
-        best = max(stuff, key=lambda s: s["score"])
-        fused = [s for s in fused if s["cat"] != 1 or s is best]
+    if has_stuff_u8 and len(id_meta) < max_segs:
+        stuff_prob = fused_obj["stuff_u8"].astype(np.float32) / 255.0
+        stuff_keep = (stuff_prob >= st_thr - 1e-6) & (pan_w == 0)
+        if stuff_keep.any() and int(stuff_keep.sum()) * area_scale >= 0.8 * a_thr.get(1, min_area):
+            pan_w[stuff_keep] = next_id
+            id_meta[next_id] = (1, float(stuff_prob[stuff_keep].mean()))
 
-    # greedy zero-overlap paint in score order
-    H, W = fused[0]["mask"].shape if fused else (0, 0)
-    claimed = np.zeros((H, W), dtype=bool)
+    if (Hw, Ww) != (H0, W0):
+        pan_nat = cv2.resize(pan_w, (W0, H0), interpolation=cv2.INTER_NEAREST)
+    else:
+        pan_nat = pan_w
+    return pan_nat.astype(np.int32), id_meta
+
+
+def labelmap_to_rle_cell(pan_nat, id_meta, class_min_area=None, min_area=1):
+    """Extract per-segment RLE dicts one segment at a time (tiny RAM)."""
+    if pan_nat.size == 0 or not id_meta:
+        return []
+    H0, W0 = pan_nat.shape[:2]
+    a_thr = {1: int(min_area), 2: int(min_area),
+             3: int(min_area), 4: int(min_area)}
+    if class_min_area:
+        for k, v in class_min_area.items():
+            a_thr[int(k)] = int(v)
+    ids = np.unique(pan_nat[pan_nat > 0])
     out = []
-    for s in fused[:max_segs]:
-        keep = s["mask"] & ~claimed
-        if int(keep.sum()) < min_area:
+    for sid in ids.tolist():
+        meta = id_meta.get(int(sid))
+        if meta is None:
             continue
-        claimed |= s["mask"]
-        out.append({"category_id": s["cat"], "mask": keep,
-                    "score": s["score"]})
+        cat, _ = meta
+        m = (pan_nat == int(sid))
+        if int(m.sum()) < a_thr.get(cat, min_area):
+            continue
+        out.append({
+            "category_id": int(cat),
+            "segmentation": {"size": [int(H0), int(W0)],
+                             "counts": encode_rle(m)},
+        })
+    return out
+
+
+def mask_wbf(cands, score_thr=0.30, iou_thr=0.5, min_area=8,
+             max_segs=200, n_views=None, orig_hw=None, stuff_thr=None,
+             class_score_thr=None, class_min_area=None):
+    """Cluster & fuse candidates via compact WBF, paint zero-overlap label map,
+    and return native-res [{'category_id','mask','score'}]."""
+    fused_obj = fuse_candidates_compact(
+        cands, n_views=n_views, iou_thr=iou_thr, orig_hw=orig_hw)
+    pan_nat, id_meta = paint_from_fused(
+        fused_obj, score_thr=score_thr, min_area=min_area,
+        max_segs=max_segs, stuff_thr=stuff_thr,
+        class_score_thr=class_score_thr, class_min_area=class_min_area)
+    if not id_meta or pan_nat.size == 0:
+        return []
+    _, _, a_thr = _resolve_thresholds(
+        score_thr, min_area, stuff_thr, class_score_thr, class_min_area)
+    ids = np.unique(pan_nat[pan_nat > 0])
+    out = []
+    for sid in ids.tolist():
+        meta = id_meta.get(int(sid))
+        if meta is None:
+            continue
+        cat, sc = meta
+        m = (pan_nat == int(sid))
+        if int(m.sum()) < a_thr.get(cat, min_area):
+            continue
+        out.append({"category_id": int(cat), "mask": m, "score": float(sc)})
+    out.sort(key=lambda s: -s["score"])
     return out
 
 
@@ -338,11 +541,9 @@ def oof_sweep(cands_by_iid, sweep):
     image, filter fused segs, score vs GT with strict pq_score.
     Returns ({cfg: result_dict}, best_cfg)."""
     accs = {cfg: PQAcc() for cfg in sweep}
-    fused_cache = {}
     for iid, (cands, gt, shape, f) in cands_by_iid.items():
         fused_all = mask_wbf(cands, score_thr=0.0, iou_thr=0.5,
-                             min_area=1, max_segs=400)
-        fused_cache[iid] = fused_all
+                             min_area=1, max_segs=400, orig_hw=shape)
         for cfg in sweep:
             segs = [s for s in fused_all
                     if s["score"] >= cfg[0]
@@ -355,10 +556,73 @@ def oof_sweep(cands_by_iid, sweep):
     return results, chosen
 
 
+def oof_sweep_per_class(fused_by_iid):
+    """Per-class coordinate ascent over stuff_thr + class_score_thr[2..4]
+    + class_min_area[2..4] using compact fused caches.
+    fused_by_iid = {iid: (fused_obj, gt_segs, shape, fold)}.
+    Returns (params_dict, best_result_dict)."""
+    def _eval(st_thr, s_thr, a_thr):
+        acc = PQAcc()
+        for iid, (fused_obj, gt, shape, _) in fused_by_iid.items():
+            pan_nat, id_meta = paint_from_fused(
+                fused_obj, score_thr=0.30, min_area=8, max_segs=200,
+                stuff_thr=st_thr, class_score_thr=s_thr,
+                class_min_area=a_thr)
+            pred = labelmap_to_rle_cell(pan_nat, id_meta, class_min_area=a_thr)
+            acc.add_image(gt, pred, shape)
+        return acc.result()
+
+    st_thr = 0.35
+    s_thr = {2: 0.35, 3: 0.35, 4: 0.35}
+    a_thr = {1: 16, 2: 16, 3: 16, 4: 16}
+    best_res = _eval(st_thr, s_thr, a_thr)
+    best_pq = best_res["pq"]
+
+    if not fused_by_iid:
+        return {
+            "stuff_thr": st_thr,
+            "class_score_thr": {str(c): s_thr[c] for c in (2, 3, 4)},
+            "class_min_area": {str(c): a_thr[c] for c in (1, 2, 3, 4)},
+            "score_thr": 0.35,
+            "min_area": 16,
+        }, best_res
+
+    stuff_grid = [0.15, 0.25, 0.35, 0.45, 0.55]
+    score_grid = [0.15, 0.25, 0.35, 0.45, 0.55, 0.65]
+    area_grid = [8, 16, 32, 64]
+
+    for _ in range(2):
+        for cand_st in stuff_grid:
+            r = _eval(cand_st, s_thr, a_thr)
+            if r["pq"] > best_pq + 1e-9:
+                best_pq, best_res, st_thr = r["pq"], r, cand_st
+        for c in (2, 3, 4):
+            for cand_s in score_grid:
+                tmp_s = dict(s_thr)
+                tmp_s[c] = cand_s
+                r = _eval(st_thr, tmp_s, a_thr)
+                if r["pq"] > best_pq + 1e-9:
+                    best_pq, best_res, s_thr = r["pq"], r, tmp_s
+            for cand_a in area_grid:
+                tmp_a = dict(a_thr)
+                tmp_a[c] = cand_a
+                r = _eval(st_thr, s_thr, tmp_a)
+                if r["pq"] > best_pq + 1e-9:
+                    best_pq, best_res, a_thr = r["pq"], r, tmp_a
+
+    params = {
+        "stuff_thr": float(st_thr),
+        "class_score_thr": {str(c): float(s_thr[c]) for c in (2, 3, 4)},
+        "class_min_area": {str(c): int(a_thr[c]) for c in (1, 2, 3, 4)},
+        "score_thr": float(np.mean([s_thr[2], s_thr[3], s_thr[4]])),
+        "min_area": int(round(np.mean([a_thr[2], a_thr[3], a_thr[4]]))),
+    }
+    return params, best_res
+
+
 # ------------------------------------------------------------------ OOF
 def run_oof(args):
     import torch
-    from common.splits import fold_image_ids
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     folds = load_or_create_splits(seed=args.split_seed)
     if args.folds_json:
@@ -369,23 +633,13 @@ def run_oof(args):
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    variants = D4_VARIANTS if args.tta else [(0, 0)]
-    # threshold sweep configs (score_thr, min_area)
-    sweep = [(0.20, 6), (0.30, 8), (0.45, 10), (0.60, 12)]
-    cands_by_iid = {}
+    variants = _resolve_variants(args)
+    tta_mode = "none" if not getattr(args, "tta", True) else (args.tta_mode or "rot4")
+    fused_by_iid = {}
 
     for f in args.folds:
-        ckpt = Path(args.ckpt_dir) / f"fold{f}" / f"best_v1_fold{f}.pt"
-        if not ckpt.exists():
-            ckpt = Path(args.ckpt_dir) / f"fold{f}" / f"last_v1_fold{f}.pt"
-        if not ckpt.exists():
-            # legacy flat names
-            for name in ("best_v1_fold.pt", "last_v1_fold.pt"):
-                p = Path(args.ckpt_dir) / f"fold{f}" / name
-                if p.exists():
-                    ckpt = p
-                    break
-        if not ckpt.exists():
+        ckpt = _find_fold_ckpt(args.ckpt_dir, f)
+        if ckpt is None:
             log(f"fold {f}: NO CKPT, skip")
             continue
         model, proc, _ = build_model_from_ckpt(ckpt)
@@ -396,47 +650,57 @@ def run_oof(args):
         if args.limit:
             va_ids = va_ids[: args.limit]
         gt_map = load_gt_map(data_dir, va_ids)
-        log(f"fold {f}: val={len(va_ids)} ckpt={ckpt.name}")
+        log(f"fold {f}: val={len(va_ids)} ckpt={ckpt.name} tta={tta_mode}({len(variants)})")
         for ii, iid in enumerate(va_ids):
             z = np.load(Path(cache_dir) / f"{iid}.npz")
-            img_c, pan_c = z["img"], z["pan"]
-            cats = z["seg_cats"]
+            img_c = z["img"]
             H0, W0 = (int(x) for x in z["orig_hw"])
             cands = extract_candidates(
                 model, img_c, (H0, W0), device, T=args.img_size,
                 variants=variants, score_thr=0.05, mask_thr=0.35,
                 topk=args.topk)
+            fused_obj = fuse_candidates_compact(
+                cands, n_views=len(variants), iou_thr=0.5, orig_hw=(H0, W0))
+            del cands
             gt = gt_map.get(iid, [])
-            shape = (H0, W0)
-            cands_by_iid[iid] = (cands, gt, shape, f)
+            fused_by_iid[iid] = (fused_obj, gt, (H0, W0), f)
             if (ii + 1) % 20 == 0:
                 log(f"  fold{f} {ii+1}/{len(va_ids)}")
         del model
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    # ---- OOF threshold sweep (testable core) -------------------------
-    sweep_results, chosen = oof_sweep(cands_by_iid, sweep)
-    results = {str(cfg): r for cfg, r in sweep_results.items()}
-    post = {"score_thr": chosen[0], "min_area": chosen[1],
-            "mask_thr": 0.35, "iou_thr": 0.5, "tta": bool(args.tta),
-            "sweep_pq": {k: v["pq"] for k, v in results.items()},
-            "chosen_pq": results[str(chosen)]["pq"]}
+    if not fused_by_iid:
+        raise FileNotFoundError(f"no OOF checkpoints/predictions produced from {args.ckpt_dir}")
+
+    # ---- OOF per-class threshold sweep -------------------------------
+    params, best_res = oof_sweep_per_class(fused_by_iid)
+    post = {
+        "score_thr": params["score_thr"],
+        "min_area": params["min_area"],
+        "stuff_thr": params["stuff_thr"],
+        "class_score_thr": params["class_score_thr"],
+        "class_min_area": params["class_min_area"],
+        "mask_thr": 0.35,
+        "iou_thr": 0.5,
+        "tta": bool(getattr(args, "tta", True) and tta_mode != "none"),
+        "tta_mode": tta_mode,
+        "chosen_pq": best_res["pq"],
+        "per_class_pq": {str(c): v["PQ"] for c, v in best_res["per_class"].items()},
+    }
 
     # per-fold OOF prediction export + merged oof_predictions.json
+    st_thr = params["stuff_thr"]
+    s_thr = {int(k): v for k, v in params["class_score_thr"].items()}
+    a_thr = {int(k): v for k, v in params["class_min_area"].items()}
     oof_preds = {}
     fold_preds = {}
-    for iid, (cands, gt, shape, f) in cands_by_iid.items():
-        fused_all = mask_wbf(cands, score_thr=0.0, iou_thr=0.5,
-                             min_area=1, max_segs=400)
-        H0, W0 = shape
-        segs = [s for s in fused_all
-                if s["score"] >= chosen[0]
-                and int(s["mask"].sum()) >= chosen[1]]
-        row = [{"category_id": s["category_id"],
-                "segmentation": {"size": [int(H0), int(W0)],
-                                 "counts": encode_rle(s["mask"])}}
-               for s in segs]
+    for iid, (fused_obj, gt, shape, f) in fused_by_iid.items():
+        pan_nat, id_meta = paint_from_fused(
+            fused_obj, score_thr=params["score_thr"], min_area=params["min_area"],
+            max_segs=200, stuff_thr=st_thr, class_score_thr=s_thr,
+            class_min_area=a_thr)
+        row = labelmap_to_rle_cell(pan_nat, id_meta, class_min_area=a_thr)
         oof_preds[iid] = row
         fold_preds.setdefault(f, {})[iid] = row
     for f, d in fold_preds.items():
@@ -444,9 +708,9 @@ def run_oof(args):
     (out_dir / "oof_predictions.json").write_text(json.dumps(oof_preds))
     (out_dir / "postproc_v1.json").write_text(json.dumps(post, indent=2))
     (out_dir / "oof_metrics.json").write_text(json.dumps(
-        {"chosen": post, "per_config": results}, indent=2))
-    log(f"OOF DONE chosen={chosen} pq={post['chosen_pq']:.4f} "
-        f"-> {out_dir}")
+        {"chosen": post, "result": best_res}, indent=2))
+    log(f"OOF DONE pq={post['chosen_pq']:.4f} "
+        f"per_class={post['per_class_pq']} -> {out_dir}")
     return post
 
 
@@ -462,11 +726,14 @@ def run_test(args):
     if pp.exists():
         post = json.loads(pp.read_text())
     score_thr = args.score_thr if args.score_thr is not None \
-        else post.get("score_thr", 0.30)
+        else post.get("score_thr", 0.35)
     min_area = args.min_area if args.min_area is not None \
-        else post.get("min_area", 8)
+        else post.get("min_area", 16)
+    stuff_thr = post.get("stuff_thr", score_thr) if args.score_thr is None else args.score_thr
+    class_score_thr = None if args.score_thr is not None else post.get("class_score_thr")
+    class_min_area = None if args.min_area is not None else post.get("class_min_area")
     mask_thr = post.get("mask_thr", 0.35)
-    variants = D4_VARIANTS if args.tta else [(0, 0)]
+    variants = _resolve_variants(args, post=post)
 
     test_dir = Path(data_dir) / "test" / "images"
     if not test_dir.exists():
@@ -476,27 +743,26 @@ def run_test(args):
                   {".jpg", ".jpeg", ".png", ".webp", ".bmp"})
     if args.limit:
         imgs = imgs[: args.limit]
-    log(f"test: {len(imgs)} images thr=({score_thr},{mask_thr},"
-        f"min_area={min_area}) tta={args.tta}")
+    log(f"test: {len(imgs)} images thr=(score={score_thr},stuff={stuff_thr},"
+        f"mask={mask_thr},min_area={min_area}) tta_views={len(variants)}")
 
     # load all fold ckpts
     ckpts = []
     for f in args.folds:
-        for name in (f"best_v1_fold{f}.pt", f"last_v1_fold{f}.pt",
-                     "best_v1_fold.pt", "last_v1_fold.pt"):
-            p = Path(args.ckpt_dir) / f"fold{f}" / name
-            if p.exists():
-                ckpts.append((f, p))
-                break
+        p = _find_fold_ckpt(args.ckpt_dir, f)
+        if p is not None:
+            ckpts.append((f, p))
     models = []
     for f, p in ckpts:
         m, proc, _ = build_model_from_ckpt(p)
         m.to(device).eval()
         models.append((f, m))
-        log(f"loaded fold{f} <- {p.name}")
+        log(f"loaded fold{f} <- {p}")
     if not models:
-        raise FileNotFoundError("no fold checkpoints found")
+        raise FileNotFoundError(f"no fold checkpoints found under {args.ckpt_dir}")
 
+    n_views = max(1, len(models) * len(variants))
+    a_thr_eff = {int(k): int(v) for k, v in class_min_area.items()} if class_min_area else None
     rows = []
     for ii, p in enumerate(imgs):
         iid = p.stem
@@ -510,9 +776,17 @@ def run_test(args):
             for c in cs:
                 c["model"] = f
             all_cands.extend(cs)
-        segs = mask_wbf(all_cands, score_thr=score_thr,
-                        iou_thr=0.5, min_area=min_area, max_segs=200)
-        rows.append(make_row(iid, segs_to_cell(segs, (H0, W0))))
+        fused_obj = fuse_candidates_compact(
+            all_cands, n_views=n_views, iou_thr=0.5, orig_hw=(H0, W0))
+        del all_cands
+        pan_nat, id_meta = paint_from_fused(
+            fused_obj, score_thr=score_thr, min_area=min_area,
+            max_segs=200, stuff_thr=stuff_thr,
+            class_score_thr=class_score_thr,
+            class_min_area=a_thr_eff)
+        cell_segs = labelmap_to_rle_cell(
+            pan_nat, id_meta, class_min_area=a_thr_eff, min_area=min_area)
+        rows.append(make_row(iid, cell_segs))
         if (ii + 1) % 25 == 0:
             log(f"  test {ii+1}/{len(imgs)} segs={len(cell_segs)}")
 
@@ -533,13 +807,13 @@ def run_test(args):
     for p in imgs:
         with Image.open(p) as im:
             sizes[p.stem] = im.size[::-1]      # (H,W)
-    df = pd.DataFrame(rows)
     out_csv = out_dir / "submission_v1.csv"
     df2, stats = save_and_validate_submission(
         rows, sample, sizes, out_csv)
     (out_dir / "test_metrics.json").write_text(json.dumps(
         {"stats": {k: v for k, v in stats.items() if k != "sha256"},
-         "postproc": post, "n_models": len(models)}, indent=2))
+         "postproc": post, "n_models": len(models),
+         "n_views": n_views}, indent=2))
     log(f"TEST DONE -> {out_csv}")
     return stats
 
@@ -580,7 +854,9 @@ def main():
     ap.add_argument("--max-side", type=int, default=1280)
     ap.add_argument("--tta", action="store_true", default=True)
     ap.add_argument("--no-tta", dest="tta", action="store_false")
-    ap.add_argument("--topk", type=int, default=64)
+    ap.add_argument("--tta-mode", choices=["none", "flip", "rot4", "d4"],
+                    default=None)
+    ap.add_argument("--topk", type=int, default=200)
     ap.add_argument("--score-thr", type=float, default=None)
     ap.add_argument("--min-area", type=int, default=None)
     ap.add_argument("--limit", type=int, default=0)

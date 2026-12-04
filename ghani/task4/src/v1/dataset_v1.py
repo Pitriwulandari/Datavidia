@@ -83,21 +83,27 @@ class Task4V1Dataset(Dataset):
         return (d["img"], d["pan"], d["seg_cats"],
                 tuple(int(x) for x in d["orig_hw"]))
 
-    def _mosaic_pool(self, exclude_iid, rng):
+    def _mosaic_pool(self, exclude_iid, rng, k=3):
         picks = []
+        used = {exclude_iid}
         tries = 0
-        while len(picks) < 4 and tries < 30 and self.pool_ids:
+        while len(picks) < k and tries < 40 and self.pool_ids:
             tries += 1
             iid = self.pool_ids[int(rng.randint(0, len(self.pool_ids)))]
-            if iid == exclude_iid:
+            if iid in used:
                 continue
-            if iid not in self._pool_cache:
+            used.add(iid)
+            if iid in self._pool_cache:
+                item = self._pool_cache[iid]
+            else:
                 try:
-                    self._pool_cache[iid] = self._load(iid)[:3]
+                    item = self._load(iid)[:3]
                 except Exception:
                     continue
-            picks.append(self._pool_cache[iid])
-        return picks if len(picks) >= 4 else None
+                if len(self._pool_cache) < 48:
+                    self._pool_cache[iid] = item
+            picks.append(item)
+        return picks if len(picks) >= k else None
 
     def __len__(self):
         return len(self.ids)
@@ -108,13 +114,18 @@ class Task4V1Dataset(Dataset):
         rng = self._sample_rng(idx)
 
         mosaic_items = None
-        if self.train and self.mosaic_p > 0:
-            mosaic_items = self._mosaic_pool(iid, rng)
+        use_mosaic = (self.train and self.mosaic_p > 0.0
+                      and len(self.pool_ids) >= 3
+                      and float(rng.rand()) < self.mosaic_p)
+        if use_mosaic:
+            others = self._mosaic_pool(iid, rng, k=3)
+            if others is not None:
+                mosaic_items = [(img, pan, cats)] + others
 
         im, pm, ct = augment(img, pan, cats, rng,
                              train=self.train, target=self.T,
                              mosaic_items=mosaic_items,
-                             mosaic_p=1.0 if mosaic_items else 0.0)
+                             mosaic_p=1.0 if mosaic_items is not None else 0.0)
 
         # pixel values normalized CHW
         x = im.astype(np.float32) / 255.0

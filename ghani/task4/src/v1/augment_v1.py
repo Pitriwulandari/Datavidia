@@ -200,12 +200,13 @@ def _quad_resize(img, pan, bw, bh, rng):
     tmp_p = np.zeros((bh, bw), np.int32)
     dy = (bh - nH) // 2
     dx = (bw - nW) // 2
-    y0c = max(0, -dy); x0c = max(0, -dx)
-    sy = max(0, dy); sx = max(0, dx)
-    hh = min(bh - y0c, nH - sy); ww = min(bw - x0c, nW - sx)
+    dst_y = max(0, dy); src_y = max(0, -dy)
+    dst_x = max(0, dx); src_x = max(0, -dx)
+    hh = min(bh - dst_y, nH - src_y)
+    ww = min(bw - dst_x, nW - src_x)
     if hh > 0 and ww > 0:
-        tmp_i[y0c:y0c + hh, x0c:x0c + ww] = im_r[sy:sy + hh, sx:sx + ww]
-        tmp_p[y0c:y0c + hh, x0c:x0c + ww] = pm_r[sy:sy + hh, sx:sx + ww]
+        tmp_i[dst_y:dst_y + hh, dst_x:dst_x + ww] = im_r[src_y:src_y + hh, src_x:src_x + ww]
+        tmp_p[dst_y:dst_y + hh, dst_x:dst_x + ww] = pm_r[src_y:src_y + hh, src_x:src_x + ww]
     return tmp_i, tmp_p
 
 
@@ -214,7 +215,11 @@ def _mosaic(items, rng, target=896):
     [0.35,0.65]; all Stuff (cat==1) pixels merge into ONE segment id.
     Returns (img, pan, cats) with contiguous pan ids 1..N."""
     T = target
-    picks = [items[int(rng.randint(0, len(items)))] for _ in range(4)]
+    if len(items) >= 4:
+        perm = rng.permutation(len(items))[:4]
+        picks = [items[int(i)] for i in perm]
+    else:
+        picks = [items[int(rng.randint(0, len(items)))] for _ in range(4)]
     fx = int(T * float(rng.uniform(0.35, 0.65)))
     fy = int(T * float(rng.uniform(0.35, 0.65)))
     boxes = [(0, 0, fx, fy), (fx, 0, T, fy), (0, fy, fx, T), (fx, fy, T, T)]
@@ -313,17 +318,18 @@ def augment(img, pan, seg_cats, rng, train=True, target=896,
         else:
             im, pm = img.copy(), pan.copy()
         im, pm = _letterbox(im, pm, target, rng)
-        # corruptions
-        if rng.rand() < 0.30:
-            im = _blur(im, rng)
-        if rng.rand() < 0.45:
-            im = _lighting(im, rng)
-        if rng.rand() < 0.25:
-            im = _noise(im, rng)
         if rng.rand() < 0.15:
             im, pm = _elastic(im, pm, rng)
-        if rng.rand() < 0.20:
-            im, pm = _dropout(im, pm, rng)
+
+    # domain-shift corruptions apply to BOTH mosaic and single-image paths
+    if rng.rand() < 0.30:
+        im = _blur(im, rng)
+    if rng.rand() < 0.45:
+        im = _lighting(im, rng)
+    if rng.rand() < 0.25:
+        im = _noise(im, rng)
+    if rng.rand() < 0.20:
+        im, pm = _dropout(im, pm, rng)
 
     im, pm, cats = _prune(im, pm, cats, rng)
     return im, pm, cats
