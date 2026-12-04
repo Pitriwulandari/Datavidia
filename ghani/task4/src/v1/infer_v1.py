@@ -652,9 +652,9 @@ def run_oof(args):
         gt_map = load_gt_map(data_dir, va_ids)
         log(f"fold {f}: val={len(va_ids)} ckpt={ckpt.name} tta={tta_mode}({len(variants)})")
         for ii, iid in enumerate(va_ids):
-            z = np.load(Path(cache_dir) / f"{iid}.npz")
-            img_c = z["img"]
-            H0, W0 = (int(x) for x in z["orig_hw"])
+            with np.load(Path(cache_dir) / f"{iid}.npz") as z:
+                img_c = z["img"]
+                H0, W0 = (int(x) for x in z["orig_hw"])
             cands = extract_candidates(
                 model, img_c, (H0, W0), device, T=args.img_size,
                 variants=variants, score_thr=0.05, mask_thr=0.35,

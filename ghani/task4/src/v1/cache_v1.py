@@ -181,8 +181,8 @@ def build_cache(data_dir=None, out_dir=None, max_side=1280, workers=8,
 
 def load_cached(iid, cache_dir):
     """Load one cached item -> dict of arrays."""
-    z = np.load(Path(cache_dir) / f"{iid}.npz")
-    return {k: z[k] for k in z.files}
+    with np.load(Path(cache_dir) / f"{iid}.npz") as z:
+        return {k: z[k] for k in z.files}
 
 
 def list_cached_ids(cache_dir):

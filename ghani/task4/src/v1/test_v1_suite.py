@@ -14,10 +14,12 @@ T10 notebooks 0-drift + standalone materialized compat + no banned refs
 from __future__ import annotations
 
 import ast
+import atexit
 import io
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -182,20 +184,27 @@ def t2_splits():
           f"ultra_per_fold={per_fold}")
 
 
+_TEMP_CACHE_DIR = None
+
+
 def _get_test_cache(picks):
-    """Return (cache_dir, temp_obj_or_None, is_full_cache).
+    """Return (cache_dir, is_full_cache).
     On standalone Kaggle Cell 3 (before Cell 4), builds a tiny 5-image
-    temp cache cleanly so T3 & T4 never crash on missing cache_v1_1280."""
+    temp cache cleanly once per run so T3 & T4 never crash on missing cache."""
+    global _TEMP_CACHE_DIR
     from v1.cache_v1 import build_cache, list_cached_ids
     from common.splits import find_data_dir
     for cand in (TASK4 / "cache" / "v1_1280",
                  Path("/kaggle/working/cache_v1_1280")):
         if cand.exists() and len(list_cached_ids(cand)) == 302:
-            return cand, None, True
-    td = tempfile.TemporaryDirectory()
-    build_cache(find_data_dir(), td.name, max_side=1280,
-                workers=4, only_ids=set(picks))
-    return Path(td.name), td, False
+            return cand, True
+    if _TEMP_CACHE_DIR is None:
+        d = Path(tempfile.mkdtemp(prefix="t4v1_testcache_"))
+        build_cache(find_data_dir(), str(d), max_side=1280,
+                    workers=4, only_ids=set(picks))
+        _TEMP_CACHE_DIR = d
+        atexit.register(lambda p=d: shutil.rmtree(p, ignore_errors=True))
+    return _TEMP_CACHE_DIR, False
 
 
 # ---------------------------------------------------------------- T3
@@ -211,53 +220,49 @@ def t3_cache_roundtrip():
         "train_221bfc481d3443af0aeb203fcefadc49b69b4078574bba15d83db6ff885e58c0",  # 356 segs
         "train_0c5eb2c9007172d5126de4c9321a11ea589b705f7fd1f7c86992a5b48749bedb",  # 204 segs
     ]
-    cache, td, is_full = _get_test_cache(picks)
-    try:
-        ids = list_cached_ids(cache)
-        if is_full:
-            assert len(ids) == 302, f"cache has {len(ids)} != 302"
-        else:
-            assert len(ids) == len(picks), f"temp cache has {len(ids)} != {len(picks)}"
-        for iid in picks:
-            assert iid in ids, f"{iid} not cached"
-        ann = pd.read_csv(_annotation_path(find_data_dir()))
-        amap = dict(zip(ann["image_id"], ann["segments"]))
-        for iid in picks:
-            z = np.load(cache / f"{iid}.npz")
+    cache, is_full = _get_test_cache(picks)
+    ids = list_cached_ids(cache)
+    if is_full:
+        assert len(ids) == 302, f"cache has {len(ids)} != 302"
+    else:
+        assert len(ids) == len(picks), f"temp cache has {len(ids)} != {len(picks)}"
+    for iid in picks:
+        assert iid in ids, f"{iid} not cached"
+    ann = pd.read_csv(_annotation_path(find_data_dir()))
+    amap = dict(zip(ann["image_id"], ann["segments"]))
+    for iid in picks:
+        with np.load(cache / f"{iid}.npz") as z:
             img, pan = z["img"], z["pan"]
             cats = z["seg_cats"]
             H0, W0 = (int(x) for x in z["orig_hw"])
-            # pan values contiguous 1..N, single-valued (non-overlap by build)
-            assert pan.max() == len(cats), (iid, pan.max(), len(cats))
-            assert set(np.unique(cats)).issubset({1, 2, 3, 4})
-            # GT seg count matches cached seg count (area>0 filter may drop 0-area)
-            gt_segs = _json.loads(amap[iid])
-            assert len(gt_segs) >= len(cats)
-            # spot check via seg_ids mapping
-            from common.rle import decode_rle
-            import cv2
             seg_ids = z["seg_ids"]
-            Hc, Wc = pan.shape
-            ious = []
-            for v in (1, len(cats) // 2, len(cats)):
-                if v < 1 or v > len(seg_ids):
-                    continue
-                s = gt_segs[int(seg_ids[v - 1])]
-                m = decode_rle({"size": s["segmentation"]["size"],
-                                "counts": s["segmentation"]["counts"]})
-                if (Hc, Wc) != m.shape:
-                    m = cv2.resize(m.astype(np.uint8), (Wc, Hc),
-                                   interpolation=cv2.INTER_NEAREST
-                                   ).astype(bool)
-                pm = pan == v
-                iou = float((pm & m).sum() / max(1, (pm | m).sum()))
-                ious.append(iou)
-            assert ious and min(ious) > 0.9, f"{iid} spot IoUs {ious}"
-            print(f"    T3 {iid[:24]}… H0={H0}x{W0} cached={Hc}x{Wc} "
-                  f"segs={len(cats)} spotIoU={min(ious):.3f}")
-    finally:
-        if td is not None:
-            td.cleanup()
+        # pan values contiguous 1..N, single-valued (non-overlap by build)
+        assert pan.max() == len(cats), (iid, pan.max(), len(cats))
+        assert set(np.unique(cats)).issubset({1, 2, 3, 4})
+        # GT seg count matches cached seg count (area>0 filter may drop 0-area)
+        gt_segs = _json.loads(amap[iid])
+        assert len(gt_segs) >= len(cats)
+        # spot check via seg_ids mapping
+        from common.rle import decode_rle
+        import cv2
+        Hc, Wc = pan.shape
+        ious = []
+        for v in (1, len(cats) // 2, len(cats)):
+            if v < 1 or v > len(seg_ids):
+                continue
+            s = gt_segs[int(seg_ids[v - 1])]
+            m = decode_rle({"size": s["segmentation"]["size"],
+                            "counts": s["segmentation"]["counts"]})
+            if (Hc, Wc) != m.shape:
+                m = cv2.resize(m.astype(np.uint8), (Wc, Hc),
+                               interpolation=cv2.INTER_NEAREST
+                               ).astype(bool)
+            pm = pan == v
+            iou = float((pm & m).sum() / max(1, (pm | m).sum()))
+            ious.append(iou)
+        assert ious and min(ious) > 0.9, f"{iid} spot IoUs {ious}"
+        print(f"    T3 {iid[:24]}… H0={H0}x{W0} cached={Hc}x{Wc} "
+              f"segs={len(cats)} spotIoU={min(ious):.3f}")
 
 
 # ---------------------------------------------------------------- T4
@@ -273,67 +278,62 @@ def t4_augment():
         "train_221bfc481d3443af0aeb203fcefadc49b69b4078574bba15d83db6ff885e58c0",
         "train_0c5eb2c9007172d5126de4c9321a11ea589b705f7fd1f7c86992a5b48749bedb",
     ]
-    cache, td, _ = _get_test_cache(picks)
-    try:
-        ids = list_cached_ids(cache)
-        rng = np.random.RandomState(0)
-        n_checked = 0
-        for trial in range(30):
-            iid = ids[int(rng.randint(0, len(ids)))]
-            z = np.load(cache / f"{iid}.npz")
+    cache, _ = _get_test_cache(picks)
+    ids = list_cached_ids(cache)
+    rng = np.random.RandomState(0)
+    n_checked = 0
+    for trial in range(30):
+        iid = ids[int(rng.randint(0, len(ids)))]
+        with np.load(cache / f"{iid}.npz") as z:
             img, pan, cats = z["img"], z["pan"], z["seg_cats"]
-            mosaic_items = None
-            if trial % 3 == 0:
-                mosaic_items = [(img, pan, cats)]
-                for _ in range(3):
-                    j = ids[int(rng.randint(0, len(ids)))]
-                    zz = np.load(cache / f"{j}.npz")
+        mosaic_items = None
+        if trial % 3 == 0:
+            mosaic_items = [(img, pan, cats)]
+            for _ in range(3):
+                j = ids[int(rng.randint(0, len(ids)))]
+                with np.load(cache / f"{j}.npz") as zz:
                     mosaic_items.append((zz["img"], zz["pan"], zz["seg_cats"]))
-            im, pm, ct = augment(img, pan, cats, rng, train=True,
-                                 target=896, mosaic_items=mosaic_items,
-                                 mosaic_p=1.0 if mosaic_items else 0.0)
-            assert im.shape == (896, 896, 3) and im.dtype == np.uint8, im.shape
-            assert pm.shape == (896, 896) and pm.dtype == np.int32
-            assert int(pm.max()) == len(ct) or pm.max() == 0
-            stuff_ids = [i for i, c in enumerate(ct) if c == 1]
-            assert len(stuff_ids) <= 1, f"{len(stuff_ids)} stuff segs"
-            nthing = sum(1 for c in ct if c in (2, 3, 4))
-            assert nthing <= 190 and len(ct) <= 191
-            used = set(np.unique(pm[pm > 0]).tolist())
-            assert used == set(range(1, int(pm.max()) + 1)) or pm.max() == 0
-            n_checked += 1
-        # eval path deterministic
-        z = np.load(cache / f"{ids[0]}.npz")
-        r1 = np.random.RandomState(1)
-        a = augment(z["img"], z["pan"], z["seg_cats"], r1, train=False,
-                    target=896)
-        r2 = np.random.RandomState(1)
-        b = augment(z["img"], z["pan"], z["seg_cats"], r2, train=False,
-                    target=896)
-        assert np.array_equal(a[1], b[1]) and np.array_equal(a[0], b[0])
-        # _quad_resize centering check (both smaller and larger than box)
-        sm_img = np.full((40, 80, 3), 200, dtype=np.uint8)
-        sm_pan = np.ones((40, 80), dtype=np.int32)
-        qi, qp = _quad_resize(sm_img, sm_pan, 200, 200, np.random.RandomState(2))
-        assert qp.shape == (200, 200) and qp[0, 0] == 0 and qp[100, 100] == 1
-        lg_img = np.zeros((300, 300, 3), dtype=np.uint8)
-        lg_pan = np.zeros((300, 300), dtype=np.int32)
-        lg_pan[120:180, 120:180] = 7
-        _, qp2 = _quad_resize(lg_img, lg_pan, 120, 120, np.random.RandomState(2))
-        assert (qp2 == 7).any()
-        # Task4V1Dataset epoch freshness check
-        ds = Task4V1Dataset(cache, ids[:4], train=True, img_size=224,
-                            mask_lab_size=56, mosaic_p=0.20, seed=7,
-                            pool_ids=ids[:4])
-        ds.set_epoch(0)
-        x0 = ds[0]["pixel_values"].clone()
-        ds.set_epoch(1)
-        x1 = ds[0]["pixel_values"].clone()
-        assert not torch.allclose(x0, x1), "set_epoch did not vary sample"
-        print(f"    T4 detail: {n_checked} train augs + centering + epoch OK")
-    finally:
-        if td is not None:
-            td.cleanup()
+        im, pm, ct = augment(img, pan, cats, rng, train=True,
+                             target=896, mosaic_items=mosaic_items,
+                             mosaic_p=1.0 if mosaic_items else 0.0)
+        assert im.shape == (896, 896, 3) and im.dtype == np.uint8, im.shape
+        assert pm.shape == (896, 896) and pm.dtype == np.int32
+        assert int(pm.max()) == len(ct) or pm.max() == 0
+        stuff_ids = [i for i, c in enumerate(ct) if c == 1]
+        assert len(stuff_ids) <= 1, f"{len(stuff_ids)} stuff segs"
+        nthing = sum(1 for c in ct if c in (2, 3, 4))
+        assert nthing <= 190 and len(ct) <= 191
+        used = set(np.unique(pm[pm > 0]).tolist())
+        assert used == set(range(1, int(pm.max()) + 1)) or pm.max() == 0
+        n_checked += 1
+    # eval path deterministic
+    with np.load(cache / f"{ids[0]}.npz") as z:
+        z_img, z_pan, z_cats = z["img"], z["pan"], z["seg_cats"]
+    r1 = np.random.RandomState(1)
+    a = augment(z_img, z_pan, z_cats, r1, train=False, target=896)
+    r2 = np.random.RandomState(1)
+    b = augment(z_img, z_pan, z_cats, r2, train=False, target=896)
+    assert np.array_equal(a[1], b[1]) and np.array_equal(a[0], b[0])
+    # _quad_resize centering check (both smaller and larger than box)
+    sm_img = np.full((40, 80, 3), 200, dtype=np.uint8)
+    sm_pan = np.ones((40, 80), dtype=np.int32)
+    qi, qp = _quad_resize(sm_img, sm_pan, 200, 200, np.random.RandomState(2))
+    assert qp.shape == (200, 200) and qp[0, 0] == 0 and qp[100, 100] == 1
+    lg_img = np.zeros((300, 300, 3), dtype=np.uint8)
+    lg_pan = np.zeros((300, 300), dtype=np.int32)
+    lg_pan[120:180, 120:180] = 7
+    _, qp2 = _quad_resize(lg_img, lg_pan, 120, 120, np.random.RandomState(2))
+    assert (qp2 == 7).any()
+    # Task4V1Dataset epoch freshness check
+    ds = Task4V1Dataset(cache, ids[:4], train=True, img_size=224,
+                        mask_lab_size=56, mosaic_p=0.20, seed=7,
+                        pool_ids=ids[:4])
+    ds.set_epoch(0)
+    x0 = ds[0]["pixel_values"].clone()
+    ds.set_epoch(1)
+    x1 = ds[0]["pixel_values"].clone()
+    assert not torch.allclose(x0, x1), "set_epoch did not vary sample"
+    print(f"    T4 detail: {n_checked} train augs + centering + epoch OK")
 
 
 # ---------------------------------------------------------------- T5
