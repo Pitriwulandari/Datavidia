@@ -164,10 +164,10 @@ print('cache ready ->', CACHE_DIR)"""))
 
     cells.append(_code("""# Cell 5 — parallel 2xT4 fold training
 import subprocess, sys, os, pathlib, time
-FOLDS = [0, 1]                   # Day-1 quick 2-fold (~1.2h on 2xT4). Full 5-fold: [0, 1, 2, 3, 4]
-EPOCHS = 40
+FOLDS = [0, 1]                   # ~2.1h on 2xT4 @ ~5 min/ep. Full 5-fold: [0, 1, 2, 3, 4]
+EPOCHS = 25
 IMG_SIZE = 896
-MAX_TRAIN_HOURS = 3.3            # per-fold wall-clock guard
+MAX_TRAIN_HOURS = 2.6            # per-fold wall-clock guard
 OUT_DIR = '/kaggle/working/models_v1'
 cmd = [sys.executable, '-u',
        'ghani/task4/src/v1/train_v1.py',
@@ -176,7 +176,7 @@ cmd = [sys.executable, '-u',
        '--epochs', str(EPOCHS), '--img-size', str(IMG_SIZE),
        '--grad-checkpoint', '--batch-size', '1', '--accum-steps', '8',
        '--lr-backbone', '1e-5', '--lr-head', '1e-4',
-       '--eval-every', '4',
+       '--eval-every', '5',
        '--max-train-hours', str(MAX_TRAIN_HOURS),
        '--data-dir', DATA_DIR, '--cache-dir', CACHE_DIR,
        '--out-dir', OUT_DIR]

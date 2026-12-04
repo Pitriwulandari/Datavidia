@@ -416,15 +416,29 @@ def t6_tiny_mask2former():
     for k, v in ld.items():
         assert v.dtype == torch.float32, (k, v.dtype)
     # _predict_panoptic un-letterbox + Stuff union validation
+    from types import SimpleNamespace
     model.eval()
     preds = _predict_panoptic(model, proc, pv[:1], (300, 500))
-    assert sum(1 for s in preds if s["category_id"] == 1) <= 1
     for s in preds:
         assert s["mask"].shape == (300, 500)
-    _validate_image_segments(preds, (300, 500), strict=True)
+    # Deterministic synthetic logits forcing non-empty segments_info with 'label_id'
+    c_log = torch.zeros(1, 4, 5)
+    c_log[0, 0, 0] = 10.0; c_log[0, 1, 0] = 10.0; c_log[0, 2, 1] = 10.0
+    mk_log = torch.full((1, 4, 56, 56), -10.0)
+    mk_log[0, 0, 15:25, 5:20] = 10.0
+    mk_log[0, 1, 30:40, 35:50] = 10.0
+    mk_log[0, 2, 18:36, 22:32] = 10.0
+    _stub = lambda pixel_values=None, pixel_mask=None: SimpleNamespace(
+        class_queries_logits=c_log, masks_queries_logits=mk_log)
+    preds_det = _predict_panoptic(_stub, proc, pv[:1], (300, 500))
+    assert len(preds_det) == 2, f"expected 2 segs (1 fused stuff + 1 thing), got {len(preds_det)}"
+    assert {s["category_id"] for s in preds_det} == {1, 2}
+    for s in preds_det:
+        assert s["mask"].shape == (300, 500)
+    _validate_image_segments(preds_det, (300, 500), strict=True)
     print(f"    T6 detail: loss={float(loss):.3f} keys={len(ld)} "
           f"bb_params={len(bb_params)} head_params={len(head_params)} "
-          f"pred_segs={len(preds)}")
+          f"pred_segs={len(preds_det)}")
 
 
 # ---------------------------------------------------------------- T7

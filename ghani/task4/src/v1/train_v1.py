@@ -174,7 +174,7 @@ def forward_loss_fp32(model, batch, device):
 
 
 @torch.no_grad()
-def _predict_panoptic(model, proc, pixel_values, target_hw):
+def _predict_panoptic(model, proc, pixel_values, target_hw, threshold=0.35):
     """One image -> list of pred segment dicts at native (H,W)."""
     import torch
     amp = pixel_values.is_cuda
@@ -187,7 +187,8 @@ def _predict_panoptic(model, proc, pixel_values, target_hw):
                         pixel_values.shape[0], T_h, T_w,
                         device=pixel_values.device))
     res = proc.post_process_panoptic_segmentation(
-        out, target_sizes=[(T_h, T_w)])[0]
+        out, threshold=threshold, label_ids_to_fuse={0},
+        target_sizes=[(T_h, T_w)])[0]
     seg_map = res["segmentation"].cpu().numpy().astype(np.int32)
     fit = min(T_h / max(1, H0), T_w / max(1, W0))
     nH = max(1, min(T_h, int(round(H0 * fit))))
@@ -205,7 +206,7 @@ def _predict_panoptic(model, proc, pixel_values, target_hw):
     stuff_mask = None
     for info in res["segments_info"]:
         sid = int(info["id"])
-        hf_id = int(info["category_id"])
+        hf_id = int(info.get("label_id", info.get("category_id", -1)))
         comp_cat = HF_TO_CAT.get(hf_id)
         if comp_cat is None:
             continue
@@ -227,17 +228,25 @@ def evaluate_val(model, proc, va_ds, device, max_images=None,
     """Native-resolution PQ on the val fold (single centered letterbox)."""
     import torch
     from common.pq_metric import pq_score
+    from common.rle import encode_rle
     model.eval()
     gt_d, pr_d = {}, {}
     n = len(va_ds) if max_images is None else min(max_images, len(va_ds))
     for i in range(n):
         item = va_ds[i]
         pv = item["pixel_values"].unsqueeze(0).to(device)
-        H0, W0 = item["orig_hw"]
-        pred = _predict_panoptic(model, proc, pv, (int(H0), int(W0)))
+        H0, W0 = int(item["orig_hw"][0]), int(item["orig_hw"][1])
+        pred = _predict_panoptic(model, proc, pv, (H0, W0))
+        pred_rle = [
+            {"category_id": int(s["category_id"]),
+             "segmentation": {"size": [H0, W0],
+                              "counts": encode_rle(s["mask"])}}
+            for s in pred
+        ]
+        del pred
         iid = item["image_id"]
-        gt_d[iid] = ((int(H0), int(W0)), item["gt_segments"])
-        pr_d[iid] = ((int(H0), int(W0)), pred)
+        gt_d[iid] = ((H0, W0), item["gt_segments"])
+        pr_d[iid] = ((H0, W0), pred_rle)
         if (i + 1) % 20 == 0:
             log(f"  {desc} {i + 1}/{n}")
     model.train()
