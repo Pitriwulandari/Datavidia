@@ -92,14 +92,40 @@ import os, sys, json, subprocess, pathlib, textwrap
 print(subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total',
                       '--format=csv'], capture_output=True, text=True).stdout)
 DATA_DIR = None
-for base in ['/kaggle/input']:
-    for p in pathlib.Path(base).rglob('annotation.csv'):
-        d = p.parent.parent if p.parent.name == 'train' else p.parent
-        if (d/'train'/'images').exists() or (d/'images').exists():
+# symlink-safe walk: Kaggle mounts datasets via symlinks under
+# /kaggle/input/competitions/... and pathlib.rglob does NOT follow them.
+seen = set()
+for root, dirs, files in os.walk('/kaggle/input', followlinks=True):
+    rp = os.path.realpath(root)
+    if rp in seen:
+        dirs[:] = []
+        continue
+    seen.add(rp)
+    if 'annotation.csv' in files:
+        d = pathlib.Path(root)
+        d = d.parent if d.name == 'train' else d
+        if ((d/'train'/'images').exists() or (d/'images').exists()
+                or (d/'test'/'images').exists()):
             DATA_DIR = str(d); break
-    if DATA_DIR: break
 print('DATA_DIR =', DATA_DIR)
-assert DATA_DIR, 'Task-4 dataset not found under /kaggle/input'
+if DATA_DIR is None:
+    # diagnostic: show top-2 levels of /kaggle/input before asserting
+    try:
+        for e in sorted(os.listdir('/kaggle/input'))[:50]:
+            p2 = '/kaggle/input/' + e
+            print(' input>', e,
+                  '(dir)' if os.path.isdir(p2) else '(file)')
+            if os.path.isdir(p2):
+                try:
+                    for e2 in sorted(os.listdir(p2))[:30]:
+                        print('   >', e2)
+                except Exception as ex2:
+                    print('   > <listdir failed>', ex2)
+    except Exception as ex:
+        print('input listing failed:', ex)
+assert DATA_DIR, ('Task-4 dataset not found under /kaggle/input — '
+                  'check + Add Input -> Competitions -> '
+                  'Task-4 Datavidia 11.0 in the notebook panel')
 os.environ['TASK4_DATA_DIR'] = DATA_DIR
 try:
     import transformers; print('transformers', transformers.__version__)
@@ -231,22 +257,50 @@ import os, sys, json, pathlib, subprocess
 print(subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total',
                       '--format=csv'], capture_output=True, text=True).stdout)
 CKPT_DIRS, RES_DIRS, DATA_DIR = [], [], None
-for p in pathlib.Path('/kaggle/input').rglob('*'):
-    if p.is_dir() and any(p.glob('best_v1_fold*.pt')):
-        root_d = p.parent if p.name.startswith('fold') else p
-        if root_d not in CKPT_DIRS:
-            CKPT_DIRS.append(root_d)
-    if p.is_file() and p.name == 'postproc_v1.json':
-        if p.parent not in RES_DIRS:
-            RES_DIRS.append(p.parent)
-for p in pathlib.Path('/kaggle/input').rglob('annotation.csv'):
-    d = p.parent.parent if p.parent.name == 'train' else p.parent
-    if (d/'train'/'images').exists() or (d/'images').exists():
-        DATA_DIR = str(d); break
+# symlink-safe walk (pathlib.rglob does NOT follow /kaggle/input links)
+seen = set()
+for root, dirs, files in os.walk('/kaggle/input', followlinks=True):
+    rp = os.path.realpath(root)
+    if rp in seen:
+        dirs[:] = []
+        continue
+    seen.add(rp)
+    rd = pathlib.Path(root)
+    for f in files:
+        if f.startswith('best_v1_fold') and f.endswith('.pt'):
+            # keep parent-of-foldX collapse so we don't duplicate subdirs
+            root_d = rd.parent if rd.name.startswith('fold') else rd
+            if root_d not in CKPT_DIRS:
+                CKPT_DIRS.append(root_d)
+        elif f == 'postproc_v1.json':
+            if rd not in RES_DIRS:
+                RES_DIRS.append(rd)
+    if 'annotation.csv' in files:
+        d = rd.parent if rd.name == 'train' else rd
+        if ((d/'train'/'images').exists() or (d/'images').exists()
+                or (d/'test'/'images').exists()):
+            DATA_DIR = str(d)
 print('ckpt_dirs:', CKPT_DIRS)
 print('res_dirs :', RES_DIRS)
 print('DATA_DIR =', DATA_DIR)
-assert CKPT_DIRS and DATA_DIR, 'fold checkpoints or dataset not found'"""))
+if not CKPT_DIRS or DATA_DIR is None:
+    # diagnostic: show top-2 levels of /kaggle/input before asserting
+    try:
+        for e in sorted(os.listdir('/kaggle/input'))[:50]:
+            p2 = '/kaggle/input/' + e
+            print(' input>', e,
+                  '(dir)' if os.path.isdir(p2) else '(file)')
+            if os.path.isdir(p2):
+                try:
+                    for e2 in sorted(os.listdir(p2))[:30]:
+                        print('   >', e2)
+                except Exception as ex2:
+                    print('   > <listdir failed>', ex2)
+    except Exception as ex:
+        print('input listing failed:', ex)
+assert CKPT_DIRS and DATA_DIR, ('fold checkpoints or Task-4 dataset '
+                                'not found under /kaggle/input — check '
+                                '+ Add Input in the notebook panel')"""))
 
     cells.append(_code(_materialize_cell(sources)))
 

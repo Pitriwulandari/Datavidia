@@ -648,6 +648,12 @@ def t10_notebooks():
             assert nb_path.exists(), f"missing {nb_path}"
             nb = json.loads(nb_path.read_text(encoding="utf8"))
             assert nb["nbformat"] == 4
+            # regression: Cell 1 must use symlink-safe os.walk
+            cell1 = "".join(nb["cells"][1]["source"])
+            assert "followlinks=True" in cell1, \
+                f"{nb_path.name}: Cell 1 missing followlinks=True"
+            assert "rglob('annotation.csv')" not in cell1, \
+                f"{nb_path.name}: Cell 1 still uses rglob for annotation.csv"
             codes = ["".join(c["source"]) for c in nb["cells"]
                      if c["cell_type"] == "code"]
             joined = "\n".join(codes)

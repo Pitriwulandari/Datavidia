@@ -46,11 +46,19 @@ def find_data_dir():
                     "Task-4-Datavidia-11.0", "Task-4", "task-4", "data"]:
             cands.append(_p / pat)
         cands.append(_p / "ghani" / "task-4-datavidia" / "dataset")
-    # Kaggle input search
-    for base in (Path("/kaggle/input"), Path("/kaggle/input") if os.name != "nt"
-                 else None):
-        if base and base.exists():
-            for p in base.rglob("annotation.csv"):
+    # Kaggle input search — symlink-safe os.walk (pathlib rglob does NOT
+    # follow symlinks; Kaggle mounts datasets via symlinks under
+    # /kaggle/input/competitions/...).
+    base = Path("/kaggle/input")
+    if base.exists():
+        seen = set()
+        for root, _, files in os.walk(base, followlinks=True):
+            rp = os.path.realpath(root)
+            if rp in seen:
+                continue
+            seen.add(rp)
+            if "annotation.csv" in files:
+                p = Path(root) / "annotation.csv"
                 cands.append(p.parent.parent if p.parent.name == "train"
                              else p.parent)
     for c in cands:
