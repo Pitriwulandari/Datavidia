@@ -81,14 +81,28 @@ def _get_test_cache():
 # ------------------------------------------------------------------- T1
 def t1_augment_v2():
     from v1.cache_v1 import load_cached
-    from v2.augment_v2 import augment_v2, _paste_cutmix_patches
+    from v2.augment_v2 import (augment_v2, _lsj_crop_or_letterbox,
+                               _paste_cutmix_patches)
     cache = _get_test_cache()
     ids = [i for i in _pick_val_ids(4) if (cache / f"{i}.npz").exists()]
     items = [load_cached(i, cache) for i in ids]
     pool = [(it["img"], it["pan"], it["seg_cats"]) for it in items]
 
+    # Regression: non-square extreme aspect ratios across 210 LSJ/letterbox trials
+    lsj_rng = np.random.RandomState(101)
+    for rh, rw in [(480, 1280), (1280, 480), (300, 1200),
+                   (1200, 300), (1024, 1024), (200, 300)]:
+        syn_im = np.full((rh, rw, 3), 127, dtype=np.uint8)
+        syn_pm = np.zeros((rh, rw), dtype=np.int32)
+        syn_pm[rh // 4:max(rh // 4 + 1, 3 * rh // 4),
+               rw // 4:max(rw // 4 + 1, 3 * rw // 4)] = 1
+        for _ in range(35):
+            oi, op = _lsj_crop_or_letterbox(syn_im, syn_pm, 896, lsj_rng)
+            assert oi.shape == (896, 896, 3) and oi.dtype == np.uint8, oi.shape
+            assert op.shape == (896, 896) and op.dtype == np.int32, op.shape
+
     rng = np.random.RandomState(11)
-    for t in range(30):
+    for t in range(60):
         it = items[t % len(items)]
         mates = [pool[(t + k) % len(pool)] for k in range(4)]
         ep = 0 if t < 10 else 5
@@ -122,7 +136,7 @@ def t1_augment_v2():
     for sid in set(np.unique(cm_pm[pasted]).tolist()) - {0}:
         assert int(cm_ct[sid - 1]) == 1
     assert any(int(cm_ct[sid - 1]) == 1 for sid in set(np.unique(cm_pm[pasted]).tolist()) - {0})
-    print(f"    T1 detail: 30 augment_v2 trials + CutMix overwrite OK")
+    print(f"    T1 detail: 210 non-square LSJ + 60 augment_v2 trials + CutMix OK")
 
 
 # ------------------------------------------------------------------- T2

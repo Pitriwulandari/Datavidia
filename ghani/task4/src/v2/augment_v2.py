@@ -40,20 +40,19 @@ def _clamp_u8(x):
 
 
 def _lsj_crop_or_letterbox(img, pan, target, rng):
-    """50% zoom-in crop (50% Thing-biased) vs 50% jittered letterbox."""
-    if rng.rand() >= 0.50:
-        return aug1._letterbox(img, pan, target, rng,
-                               jitter=(0.55, 1.05), center=False)
+    """50% zoom-in crop (50% Thing-biased) vs 50% jittered letterbox/crop."""
     T = int(target)
     H, W = img.shape[:2]
     fit = min(T / max(1, H), T / max(1, W))
-    scale = fit * float(rng.uniform(1.05, 1.85))
+    is_zoom = bool(rng.rand() < 0.50)
+    scale = fit * float(
+        rng.uniform(1.05, 1.85) if is_zoom else rng.uniform(0.55, 1.05))
     nH, nW = max(1, int(round(H * scale))), max(1, int(round(W * scale)))
     im_r, pm_r = aug1._resize_pair(img, pan, (nW, nH))
 
-    # Optional bias center near a foreground object pixel when cropped
+    # Optional bias center near a foreground object pixel when zoomed & cropped
     cy_pref = cx_pref = None
-    if (nH > T or nW > T) and rng.rand() < 0.50:
+    if is_zoom and (nH > T or nW > T) and rng.rand() < 0.50:
         fg = np.nonzero(pm_r > 0)
         if fg[0].size > 0:
             pick = int(rng.randint(0, fg[0].size))
@@ -95,7 +94,7 @@ def _lsj_crop_or_letterbox(img, pan, target, rng):
 def _fit_crop_square(img, pan, T):
     H, W = img.shape[:2]
     sc = max(T / max(1, H), T / max(1, W))
-    nH, nW = max(1, int(round(H * sc))), max(1, int(round(W * sc)))
+    nH, nW = max(T, int(round(H * sc))), max(T, int(round(W * sc)))
     im, pm = aug1._resize_pair(img, pan, (nW, nH))
     y0 = max(0, (nH - T) // 2)
     x0 = max(0, (nW - T) // 2)

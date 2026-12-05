@@ -448,6 +448,8 @@ def run_parallel(args):
             t.join(timeout=5)
         for lf in logs:
             lf.close()
+        if bad:
+            break
     if bad:
         log(f"PARALLEL FOLDS FAILED: {bad}")
         return 1
