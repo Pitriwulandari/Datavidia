@@ -1,0 +1,45 @@
+{
+  "stats": {
+    "per_class": {
+      "1": 390,
+      "2": 4343,
+      "3": 440,
+      "4": 2181
+    },
+    "empty_images": 8,
+    "total_segments": 7354,
+    "area_pct_sum": 24650.96223738988,
+    "n_area": 393,
+    "mean_area_pct": 62.72509475162819,
+    "out_csv": "/kaggle/working/results_v1/submission_v1.csv"
+  },
+  "postproc": {
+    "score_thr": 0.4833333333333334,
+    "min_area": 53,
+    "stuff_thr": 0.35,
+    "class_score_thr": {
+      "2": 0.55,
+      "3": 0.55,
+      "4": 0.35
+    },
+    "class_min_area": {
+      "1": 16,
+      "2": 64,
+      "3": 32,
+      "4": 64
+    },
+    "mask_thr": 0.35,
+    "iou_thr": 0.5,
+    "tta": true,
+    "tta_mode": "rot4",
+    "chosen_pq": 0.44065520606563247,
+    "per_class_pq": {
+      "1": 0.692504534155361,
+      "2": 0.334773513144762,
+      "3": 0.39201815705712934,
+      "4": 0.34332461990527785
+    }
+  },
+  "n_models": 2,
+  "n_views": 8
+}
