@@ -1,0 +1,1 @@
+{"repos": [{"repoId": "facebook/mask2former-swin-large-ade-panoptic", "repoType": "model", "commitHash": "ae53ed7ab37f8ea74f23d0e4f8c3d83c184a0caa", "filePaths": ["config.json"]}]}

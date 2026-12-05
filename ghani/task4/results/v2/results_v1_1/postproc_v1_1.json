@@ -1,0 +1,40 @@
+{
+  "stuff_thr": 0.3,
+  "class_score_thr": {
+    "2": 0.45,
+    "3": 0.45,
+    "4": 0.45
+  },
+  "class_min_area": {
+    "1": 32,
+    "2": 256,
+    "3": 256,
+    "4": 128
+  },
+  "score_thr": 0.45,
+  "min_area": 213,
+  "use_adaptive_restore": true,
+  "use_quadrant_mosaic": true,
+  "mask_thr": 0.35,
+  "iou_thr": 0.5,
+  "tta": true,
+  "tta_mode": "rot4",
+  "work_max_side": 640,
+  "chosen_pq_proxy": 0.4019852437628906,
+  "per_bucket_pq": {
+    "B0_clean": 0.45153577265647593,
+    "B1_noise": 0.3478186615699925,
+    "B2_blur": 0.40913381936466886,
+    "B3_dark_color": 0.44616450093759263,
+    "B4_mosaic_cutmix": 0.46872448237093733,
+    "B5_stacked": 0.2622766985976347
+  },
+  "per_class_pq": {
+    "1": 0.6230271121252087,
+    "2": 0.30479772364469787,
+    "3": 0.3704384659034344,
+    "4": 0.30967767337822133
+  },
+  "recipe": "Ablation_D_both",
+  "n_items": 732
+}

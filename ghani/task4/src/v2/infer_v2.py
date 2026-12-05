@@ -63,7 +63,7 @@ SWEEP_MAX_SIDE = 224
 
 # ------------------------------------------------------- view transforms
 def _norm_variant(v):
-    """Accept ("d4",(k,f)) | ("denoise",(0,0)) | ("clahe",(0,0)) | (k,f)."""
+    """Accept ("d4",(k,f)) | ("denoise",(0,0)) | ("clahe",(0,0)) | ("colornorm",(0,0)) | (k,f)."""
     if isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], str):
         return v[0], tuple(v[1])
     k, f = v
@@ -71,7 +71,7 @@ def _norm_variant(v):
 
 
 def _restore_denoise(img):
-    return cv2.bilateralFilter(img, 7, 40, 25)
+    return cv2.bilateralFilter(img, 9, 65, 30)
 
 
 def _restore_clahe(img):
@@ -87,6 +87,23 @@ def _restore_clahe(img):
     return out
 
 
+def _restore_colornorm(img):
+    """Neutralize extreme color casts via percentile stretch + best-ch CLAHE."""
+    f = img.astype(np.float32)
+    lo = np.percentile(f, 2.0, axis=(0, 1))
+    hi = np.percentile(f, 98.0, axis=(0, 1))
+    norm = np.minimum(np.maximum(
+        (f - lo[None, None, :]) / np.maximum((hi - lo)[None, None, :], 12.0),
+        0.0), 1.0) * 255.0
+    stds = f.reshape(-1, 3).std(axis=0)
+    best_ch = img[:, :, int(np.argmax(stds))]
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    gray3 = np.repeat(clahe.apply(best_ch)[:, :, None], 3, axis=2).astype(
+        np.float32)
+    out = 0.55 * norm + 0.45 * gray3
+    return np.uint8(np.minimum(np.maximum(out, 0.0), 255.0))
+
+
 def _apply_view(img, kind, param):
     if kind == "d4":
         return d4_apply(img, param)
@@ -94,6 +111,8 @@ def _apply_view(img, kind, param):
         return _restore_denoise(img)
     if kind == "clahe":
         return _restore_clahe(img)
+    if kind == "colornorm":
+        return _restore_colornorm(img)
     raise ValueError(f"unknown view kind {kind!r}")
 
 
@@ -104,14 +123,21 @@ def build_adaptive_variants(img_c, base_variants, adaptive=False):
         return base
     small = cv2.resize(img_c, (256, 256), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV).astype(np.float32)
     bri = float(gray.mean())
     con = float(gray.std())
+    sat = float(hsv[:, :, 1].mean())
     hp = float(np.std(gray - cv2.GaussianBlur(gray, (3, 3), 0)))
+    r, g, b = (float(small[:, :, c].mean()) for c in (0, 1, 2))
+    green_ex = g - 0.5 * (r + b)
+    rg = r / (g + 1e-6)
     out = list(base)
     if hp > 9.0:
         out.append(("denoise", (0, 0)))
     if bri < 75.0 or con < 40.0:
         out.append(("clahe", (0, 0)))
+    if sat > 115.0 or green_ex > 15.0 or rg < 0.72 or rg > 1.32:
+        out.append(("colornorm", (0, 0)))
     return out
 
 
@@ -1811,8 +1837,298 @@ def run_oof_v2(args):
     return res
 
 
+def _is_mosaic_trigger(img_c):
+    """Smart trigger: ratio >= 2.2 anywhere, or ratio >= 1.5 on 1024x1024."""
+    is_mos, xs, ys, ratio = detect_mosaic_splits(img_c)
+    if is_mos:
+        return True, xs, ys, ratio
+    if img_c.shape[0] == 1024 and img_c.shape[1] == 1024 and ratio >= 1.5:
+        return True, xs, ys, ratio
+    return False, xs, ys, ratio
+
+
+def _find_fold_ckpt_v2(ckpt_dir, fold_idx):
+    """Resolve v2/v3/v1 fold checkpoint in priority order."""
+    base = Path(ckpt_dir)
+    names = (
+        f"best_v2_ade_fold{fold_idx}.pt",
+        f"best_v2_coco_fold{fold_idx}.pt",
+        f"best_v2_fold{fold_idx}.pt",
+        f"best_v3_ade_fold{fold_idx}.pt",
+        f"best_v3_coco_fold{fold_idx}.pt",
+        f"best_v3_fold{fold_idx}.pt",
+        f"best_v1_fold{fold_idx}.pt",
+        f"last_v2_ade_fold{fold_idx}.pt",
+        f"last_v2_coco_fold{fold_idx}.pt",
+        f"last_v2_fold{fold_idx}.pt",
+        f"last_v3_ade_fold{fold_idx}.pt",
+        f"last_v3_coco_fold{fold_idx}.pt",
+        f"last_v3_fold{fold_idx}.pt",
+        f"last_v1_fold{fold_idx}.pt",
+    )
+    for d in (base / f"fold{fold_idx}", base):
+        for name in names:
+            p = d / name
+            if p.exists():
+                return p
+    for name in names:
+        hits = sorted(base.rglob(name))
+        if hits:
+            return hits[0]
+    return _find_fold_ckpt(ckpt_dir, fold_idx)
+
+
+def _resolve_ckpt_dirs(args):
+    dirs = getattr(args, "ckpt_dirs", None)
+    if dirs:
+        return list(dirs)
+    return [args.ckpt_dir]
+
+
+def _diag_v2_tasks(args):
+    folds = load_or_create_splits(seed=args.split_seed)
+    cache_dir = args.cache_dir or str(default_cache_dir())
+    buckets = list(args.buckets) if getattr(args, "buckets", None) \
+        else list(cv2k.BUCKET_NAMES)
+    tasks = []
+    for f in args.folds:
+        va_ids = _val_items_for_fold(folds, f, cache_dir)
+        if args.limit:
+            va_ids = va_ids[: args.limit]
+        for iid in va_ids:
+            for b in buckets:
+                tasks.append((f, iid, b))
+    return tasks
+
+
+def _worker_diag_v2(args):
+    """GPU worker: multi-arch OOF across requested buckets (rot4+ad+quad)."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    folds = load_or_create_splits(seed=args.split_seed)
+    cache_dir = args.cache_dir or str(default_cache_dir())
+    ckpt_dirs = _resolve_ckpt_dirs(args)
+    tasks = _diag_v2_tasks(args)
+    tasks = [t for i, t in enumerate(tasks)
+             if i % args._nshards == args._worker]
+    log(f"[w{args._worker}] diag-v2: {len(tasks)} tasks, "
+        f"{len(ckpt_dirs)} ckpt_dirs on {device}")
+
+    by_fold = {}
+    for f, iid, b in tasks:
+        by_fold.setdefault(f, []).append((iid, b))
+
+    out_items = []
+    base_variants = [("d4", v) for v in TTA_MODES[args.tta_mode]]
+    for f, lst in by_fold.items():
+        models = []
+        for di, cdir in enumerate(ckpt_dirs):
+            p = _find_fold_ckpt_v2(cdir, f)
+            if p is not None:
+                m, _, _ = build_model_from_ckpt(p)
+                m.to(device).eval()
+                models.append((f"d{di}_f{f}", m))
+        if not models:
+            log(f"[w{args._worker}] fold{f}: no ckpts found, skip {len(lst)}")
+            continue
+        va_ids = _val_items_for_fold(folds, f, cache_dir)
+        cache = {}
+
+        def _get_item(xid):
+            if xid not in cache:
+                cache[xid] = load_cached(xid, cache_dir)
+            return cache[xid]
+
+        for ti, (iid, b) in enumerate(lst):
+            item = _get_item(iid)
+            pool = ([_get_item(x) for x in va_ids if x != iid][:24]
+                    if b in ("B4_mosaic_cutmix", "B5_stacked") else [])
+            try:
+                img_aug, pan_aug, cats_aug, ohw = cv2k.corrupt_item(
+                    item, b, iid=iid, val_pool=pool)
+                H0a, W0a = int(ohw[0]), int(ohw[1])
+                work_hw = _work_hw((H0a, W0a), args.work_max_side)
+                gt_pan, gt_cats = cv2k.build_work_gt(
+                    pan_aug, cats_aug, work_hw)
+                variants = build_adaptive_variants(
+                    img_aug, base_variants, adaptive=True)
+                trig_q, xs, ys, _ratio = _is_mosaic_trigger(img_aug)
+                all_cands = []
+                view_specs = []
+                for mi, (mid, m) in enumerate(models):
+                    vo = mi * 100
+                    cs = extract_candidates_fast(
+                        m, img_aug, (H0a, W0a), device, T=args.img_size,
+                        variants=variants, score_thr=0.05,
+                        mask_thr=args.mask_thr, topk=args.topk,
+                        work_max_side=args.work_max_side, view_offset=vo)
+                    for c in cs:
+                        c["model"] = mid
+                    all_cands.extend(cs)
+                    for vi in range(len(variants)):
+                        view_specs.append((mid, vo + vi, None))
+                    if trig_q:
+                        qvo = mi * 100 + 1000
+                        qc = extract_quadrant_candidates(
+                            m, img_aug, (H0a, W0a), device, xs, ys,
+                            T=args.img_size, score_thr=0.05,
+                            mask_thr=args.mask_thr, topk=args.topk,
+                            work_max_side=args.work_max_side,
+                            view_offset=qvo)
+                        for c in qc:
+                            c["model"] = mid
+                        all_cands.extend(qc)
+                        view_specs.extend(quadrant_view_specs(
+                            img_aug.shape[:2], work_hw, xs, ys,
+                            view_offset=qvo, model_id=mid))
+                fused = fuse_candidates_v2(
+                    all_cands, orig_hw=(H0a, W0a), view_specs=view_specs)
+                out_items.append(_make_diag_item(
+                    iid, f, b, fused, gt_pan, gt_cats, work_hw, (H0a, W0a)))
+            except Exception as e:                                # noqa: BLE001
+                log(f"[w{args._worker}] FAIL diag-v2 {iid}/{b}: {e}")
+            if (ti + 1) % 30 == 0:
+                log(f"[w{args._worker}] diag-v2 fold{f} {ti+1}/{len(lst)}")
+        for _, m in models:
+            del m
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    suffix = f"_w{args._worker}" if args._nshards > 1 else ""
+    p = out_dir / f"diag_v2_items{suffix}.pkl"
+    with open(p, "wb") as fh:
+        pickle.dump(out_items, fh, protocol=4)
+    log(f"[w{args._worker}] wrote diag-v2 {len(out_items)} items -> {p.name}")
+
+
+def _run_diag_v2_eval(args):
+    out_dir = Path(args.out_dir)
+    items = []
+    for k in range(max(1, int(args._nshards))):
+        p = out_dir / f"diag_v2_items{'_w' + str(k) if args._nshards > 1 else ''}.pkl"
+        if p.exists():
+            with open(p, "rb") as fh:
+                items.extend(pickle.load(fh))
+    if not items:
+        raise RuntimeError("no diag-v2 items produced")
+    log(f"diag-v2: {len(items)} items loaded, running sweep")
+    params, by_bucket, proxy = oof_sweep_fast(
+        items, progress_cb=lambda m: log(f"sweep: {m}"))
+    post2 = dict(params)
+    post2.update({
+        "use_adaptive_restore": True,
+        "use_quadrant_mosaic": True,
+        "mask_thr": args.mask_thr,
+        "iou_thr": 0.5,
+        "tta": True,
+        "tta_mode": args.tta_mode,
+        "work_max_side": args.work_max_side,
+        "chosen_pq_proxy": proxy["pq"],
+        "per_bucket_pq": {b: v["pq"] for b, v in by_bucket.items()},
+        "per_class_pq": {str(c): v["PQ"]
+                         for c, v in proxy["per_class"].items()},
+        "n_items": len(items),
+        "ckpt_dirs": _resolve_ckpt_dirs(args),
+    })
+    pp_out = Path(args.out_postproc) if getattr(args, "out_postproc", None) \
+        else (out_dir / "postproc_v2.json")
+    pp_out.parent.mkdir(parents=True, exist_ok=True)
+    pp_out.write_text(json.dumps(post2, indent=2))
+    rep_out = out_dir / "diag_v2_buckets.json"
+    rep_out.write_text(json.dumps({
+        "pq_testproxy": proxy["pq"],
+        "per_bucket": {b: v["pq"] for b, v in by_bucket.items()},
+        "per_class": post2["per_class_pq"],
+        "params": params,
+    }, indent=2))
+    log(f"DIAG-V2 DONE PQ_proxy={proxy['pq']:.4f} "
+        f"buckets={ {b: round(v['pq'], 4) for b, v in by_bucket.items()} } "
+        f"-> {pp_out}")
+    for p in out_dir.glob("diag_v2_items*.pkl"):
+        p.unlink()
+    return post2
+
+
+def run_diag_v2(args):
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args._worker >= 0:
+        _worker_diag_v2(args)
+        return {}
+    for p in out_dir.glob("diag_v2_items*.pkl"):
+        p.unlink()
+    avail = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    n_use = min(args.n_gpus, avail) if (args.parallel_gpus and avail >= 2) else 1
+    if n_use >= 2:
+        procs = []
+        flags = ("folds", "ckpt-dir", "ckpt-dirs", "buckets", "cache-dir",
+                 "data-dir", "out-dir", "postproc", "out-postproc",
+                 "img-size", "max-side", "tta-mode", "topk", "mask-thr",
+                 "work-max-side", "limit", "split-seed")
+        for k in range(n_use):
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = str(k)
+            cmd = _build_worker_cmd(args, "diag-v2", k, n_use, flags)
+            log(f"spawn diag-v2 gpu{k}")
+            procs.append(subprocess.Popen(cmd, env=env))
+        rc = [p.wait() for p in procs]
+        if any(r != 0 for r in rc):
+            raise RuntimeError(f"diag-v2 workers failed: {rc}")
+        args._nshards = n_use
+    else:
+        args._worker = 0
+        args._nshards = 1
+        _worker_diag_v2(args)
+    return _run_diag_v2_eval(args)
+
+
+def _export_pseudo_npz(pseudo_dir, iid, img_c, orig_hw, fused,
+                       thing_thr=0.55, stuff_thr=0.50, min_segs=2):
+    """Save high-confidence pseudo labels as cache_v1-compatible .npz."""
+    pan_w, cats_w = paint_work_v2(
+        fused, score_thr=thing_thr, min_area=128, max_segs=195,
+        stuff_thr=stuff_thr,
+        class_score_thr={2: thing_thr, 3: thing_thr, 4: thing_thr},
+        class_min_area={1: 128, 2: 128, 3: 128, 4: 128})
+    Hc, Wc = img_c.shape[:2]
+    H0, W0 = int(orig_hw[0]), int(orig_hw[1])
+    if pan_w.size == 0 or int(pan_w.max()) == 0:
+        return False
+    if pan_w.shape[:2] != (Hc, Wc):
+        pan_c = cv2.resize(pan_w.astype(np.float32), (Wc, Hc),
+                           interpolation=cv2.INTER_NEAREST).astype(np.int32)
+    else:
+        pan_c = pan_w.astype(np.int32)
+    present = np.unique(pan_c[pan_c > 0])
+    if present.size < int(min_segs):
+        return False
+    lut = np.zeros(int(pan_c.max()) + 1, dtype=np.int32)
+    seg_cats, seg_areas = [], []
+    for nid, old in enumerate(present.tolist(), start=1):
+        c = int(cats_w[old]) if old < cats_w.size else 1
+        if c not in (1, 2, 3, 4):
+            continue
+        lut[old] = nid
+        seg_cats.append(c)
+        seg_areas.append(int((pan_c == old).sum()))
+    if len(seg_cats) < int(min_segs):
+        return False
+    pan_out = lut[pan_c].astype(np.int32)
+    seg_ids = np.arange(len(seg_cats), dtype=np.int32)
+    np.savez_compressed(
+        Path(pseudo_dir) / f"{iid}.npz",
+        img=img_c.astype(np.uint8),
+        pan=pan_out,
+        seg_ids=seg_ids,
+        seg_cats=np.asarray(seg_cats, dtype=np.int32),
+        seg_areas=np.asarray(seg_areas, dtype=np.int64),
+        orig_hw=np.asarray([H0, W0], dtype=np.int32))
+    return True
+
+
 def _worker_test(args):
-    """GPU worker: predict test shard -> rows json."""
+    """GPU worker: multi-arch test shard -> rows json (+ optional pseudo npz)."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     data_dir = args.data_dir or default_data_dir()
     post = {}
@@ -1843,14 +2159,21 @@ def _worker_test(args):
     log(f"[w{args._worker}] test shard {len(imgs)} imgs on {device}")
 
     models = []
-    for f in args.folds:
-        p = _find_fold_ckpt(args.ckpt_dir, f)
-        if p is not None:
-            m, _, _ = build_model_from_ckpt(p)
-            m.to(device).eval()
-            models.append((f, m))
+    for di, cdir in enumerate(_resolve_ckpt_dirs(args)):
+        for f in args.folds:
+            p = _find_fold_ckpt_v2(cdir, f)
+            if p is not None:
+                m, _, _ = build_model_from_ckpt(p)
+                m.to(device).eval()
+                models.append((f"d{di}_f{f}", m))
     if not models:
         raise FileNotFoundError("no fold checkpoints")
+    log(f"[w{args._worker}] loaded {len(models)} model checkpoints")
+
+    pseudo_dir = getattr(args, "export_pseudo_dir", None)
+    if pseudo_dir:
+        Path(pseudo_dir).mkdir(parents=True, exist_ok=True)
+    n_pseudo = 0
 
     rows = []
     for ii, p in enumerate(imgs):
@@ -1863,10 +2186,8 @@ def _worker_test(args):
         view_specs = []
         is_mos = xs = ys = None
         if quadrant:
-            is_mos, xs, ys, _ratio = detect_mosaic_splits(img_c)
-            is_mos = is_mos or (img_c.shape[0] == 1024
-                                and img_c.shape[1] == 1024)
-        for mi, (f, m) in enumerate(models):
+            is_mos, xs, ys, _ratio = _is_mosaic_trigger(img_c)
+        for mi, (mid, m) in enumerate(models):
             vo = mi * 100
             cs = extract_candidates_fast(
                 m, img_c, (H0, W0), device, T=args.img_size,
@@ -1874,10 +2195,10 @@ def _worker_test(args):
                 topk=args.topk, work_max_side=args.work_max_side,
                 view_offset=vo)
             for c in cs:
-                c["model"] = f
+                c["model"] = mid
             all_cands.extend(cs)
             for vi in range(len(variants)):
-                view_specs.append((f, vo + vi, None))
+                view_specs.append((mid, vo + vi, None))
             if quadrant and is_mos:
                 qvo = mi * 100 + 1000
                 qc = extract_quadrant_candidates(
@@ -1886,13 +2207,19 @@ def _worker_test(args):
                     work_max_side=args.work_max_side,
                     view_offset=qvo)
                 for c in qc:
-                    c["model"] = f
+                    c["model"] = mid
                 all_cands.extend(qc)
                 view_specs.extend(quadrant_view_specs(
                     img_c.shape[:2], work_hw, xs, ys,
-                    view_offset=qvo, model_id=f))
+                    view_offset=qvo, model_id=mid))
         fused = fuse_candidates_v2(all_cands, orig_hw=(H0, W0),
                                    view_specs=view_specs)
+        if pseudo_dir and _export_pseudo_npz(
+                pseudo_dir, iid, img_c, (H0, W0), fused,
+                thing_thr=getattr(args, "pseudo_thing_thr", 0.55),
+                stuff_thr=getattr(args, "pseudo_stuff_thr", 0.50),
+                min_segs=getattr(args, "pseudo_min_segs", 2)):
+            n_pseudo += 1
         pan_nat, id_meta = paint_from_fused(
             fused, score_thr=score_thr, min_area=min_area, max_segs=200,
             stuff_thr=stuff_thr, class_score_thr=class_score_thr,
@@ -1908,7 +2235,8 @@ def _worker_test(args):
     suffix = f"_w{args._worker}" if args._nshards > 1 else ""
     with open(out / f"test_rows{suffix}.json", "w") as fh:
         json.dump(rows, fh)
-    log(f"[w{args._worker}] wrote {len(rows)} rows")
+    log(f"[w{args._worker}] wrote {len(rows)} rows"
+        + (f" (pseudo={n_pseudo})" if pseudo_dir else ""))
 
 
 def run_test_v2(args):
@@ -1923,11 +2251,12 @@ def run_test_v2(args):
     n_use = min(args.n_gpus, avail) if (args.parallel_gpus and avail >= 2) else 1
     if n_use >= 2:
         procs = []
-        flags = ("folds", "ckpt-dir", "cache-dir", "data-dir", "out-dir",
-                 "postproc", "img-size", "max-side", "tta-mode", "topk",
-                 "score-thr", "min-area", "mask-thr", "work-max-side",
-                 "limit", "split-seed", "adaptive-restore",
-                 "quadrant-mosaic")
+        flags = ("folds", "ckpt-dir", "ckpt-dirs", "cache-dir", "data-dir",
+                 "out-dir", "postproc", "out-csv", "img-size", "max-side",
+                 "tta-mode", "topk", "score-thr", "min-area", "mask-thr",
+                 "work-max-side", "limit", "split-seed", "adaptive-restore",
+                 "quadrant-mosaic", "export-pseudo-dir",
+                 "pseudo-thing-thr", "pseudo-stuff-thr", "pseudo-min-segs")
         for k in range(n_use):
             env = dict(os.environ)
             env["CUDA_VISIBLE_DEVICES"] = str(k)
@@ -1967,25 +2296,54 @@ def run_test_v2(args):
         if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
             with Image.open(p) as im:
                 sizes[p.stem] = im.size[::-1]
-    out_csv = out_dir / "submission_v1_1.csv"
+    out_csv = Path(args.out_csv) if getattr(args, "out_csv", None) \
+        else (out_dir / "submission_v1_1.csv")
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
     df2, stats = save_and_validate_submission(rows, sample, sizes, out_csv)
-    log(f"TEST v1.1 DONE -> {out_csv}")
+    log(f"TEST DONE -> {out_csv}")
+
+    pseudo_dir = getattr(args, "export_pseudo_dir", None)
+    if pseudo_dir and Path(pseudo_dir).exists():
+        accepted = []
+        cls_cnt = {"1": 0, "2": 0, "3": 0, "4": 0}
+        for zp in sorted(Path(pseudo_dir).glob("*.npz")):
+            with np.load(zp) as z:
+                sc = z["seg_cats"].tolist()
+            accepted.append(zp.stem)
+            for c in sc:
+                if str(c) in cls_cnt:
+                    cls_cnt[str(c)] += 1
+        man = {"accepted_ids": accepted, "count": len(accepted),
+               "per_class": cls_cnt,
+               "thing_thr": getattr(args, "pseudo_thing_thr", 0.55),
+               "stuff_thr": getattr(args, "pseudo_stuff_thr", 0.50)}
+        (Path(pseudo_dir) / "pseudo_manifest.json").write_text(
+            json.dumps(man, indent=2))
+        log(f"PSEUDO EXPORT: {len(accepted)} imgs, cls={cls_cnt} -> {pseudo_dir}")
     return stats
 
 
 # ------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["diag-v1", "oof", "test"],
+    ap.add_argument("--mode", choices=["diag-v1", "diag-v2", "oof", "test"],
                     default=None)
     ap.add_argument("--folds", type=int, nargs="+", default=[0, 1])
     ap.add_argument("--split-seed", type=int, default=42)
     ap.add_argument("--ckpt-dir", default="ghani/task4/models/v1")
+    ap.add_argument("--ckpt-dirs", nargs="+", default=None)
+    ap.add_argument("--buckets", nargs="+", default=None)
     ap.add_argument("--cache-dir", default=None)
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--out-dir", default="ghani/task4/results/v2")
     ap.add_argument("--postproc",
                     default="ghani/task4/results/v1/postproc_v1.json")
+    ap.add_argument("--out-postproc", default=None)
+    ap.add_argument("--out-csv", default=None)
+    ap.add_argument("--export-pseudo-dir", default=None)
+    ap.add_argument("--pseudo-thing-thr", type=float, default=0.55)
+    ap.add_argument("--pseudo-stuff-thr", type=float, default=0.50)
+    ap.add_argument("--pseudo-min-segs", type=int, default=2)
     ap.add_argument("--img-size", type=int, default=896)
     ap.add_argument("--max-side", type=int, default=1280)
     ap.add_argument("--work-max-side", type=int, default=WORK_MAX_SIDE)
@@ -2010,12 +2368,14 @@ def main():
 
     if args.mode == "diag-v1":
         run_diag_v1(args)
+    elif args.mode == "diag-v2":
+        run_diag_v2(args)
     elif args.mode == "oof":
         run_oof_v2(args)
     elif args.mode == "test":
         run_test_v2(args)
     else:
-        ap.error("specify --mode diag-v1|oof|test")
+        ap.error("specify --mode diag-v1|diag-v2|oof|test")
     return 0
 
 

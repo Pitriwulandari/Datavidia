@@ -1,0 +1,178 @@
+{
+  "recipes": {
+    "Baseline_v1": {
+      "pq_testproxy": 0.3850909298060962,
+      "per_bucket": {
+        "B0_clean": 0.450365249899905,
+        "B1_noise": 0.33440249277983936,
+        "B2_blur": 0.4092695637608481,
+        "B3_dark_color": 0.4352878235965996,
+        "B4_mosaic_cutmix": 0.42147402294093783,
+        "B5_stacked": 0.24595300148227378
+      },
+      "per_class": {
+        "1": 0.6170127179050852,
+        "2": 0.27693066945740863,
+        "3": 0.34567467663139373,
+        "4": 0.3007456552304972
+      },
+      "params": {
+        "stuff_thr": 0.35,
+        "class_score_thr": {
+          "2": 0.55,
+          "3": 0.55,
+          "4": 0.35
+        },
+        "class_min_area": {
+          "1": 16,
+          "2": 64,
+          "3": 32,
+          "4": 64
+        },
+        "use_adaptive_restore": false,
+        "use_quadrant_mosaic": false
+      }
+    },
+    "Ablation_A_retuned": {
+      "pq_testproxy": 0.3886001084225268,
+      "per_bucket": {
+        "B0_clean": 0.4481312588968246,
+        "B1_noise": 0.33903628114215156,
+        "B2_blur": 0.4129448177639657,
+        "B3_dark_color": 0.4371857340064588,
+        "B4_mosaic_cutmix": 0.4257285665929303,
+        "B5_stacked": 0.2558631071653045
+      },
+      "per_class": {
+        "1": 0.6125844668875209,
+        "2": 0.2771925606250654,
+        "3": 0.3615288103103027,
+        "4": 0.3030945958672182
+      },
+      "params": {
+        "stuff_thr": 0.3,
+        "class_score_thr": {
+          "2": 0.55,
+          "3": 0.45,
+          "4": 0.36
+        },
+        "class_min_area": {
+          "1": 32,
+          "2": 256,
+          "3": 256,
+          "4": 256
+        },
+        "score_thr": 0.4533333333333333,
+        "min_area": 256,
+        "use_adaptive_restore": false,
+        "use_quadrant_mosaic": false
+      }
+    },
+    "Ablation_B_adaptive": {
+      "pq_testproxy": 0.39457836623407583,
+      "per_bucket": {
+        "B0_clean": 0.45037991588753196,
+        "B1_noise": 0.3462092259494443,
+        "B2_blur": 0.4096004916089688,
+        "B3_dark_color": 0.44706192710018594,
+        "B4_mosaic_cutmix": 0.44112217307840895,
+        "B5_stacked": 0.254977782354839
+      },
+      "per_class": {
+        "1": 0.6140327039461746,
+        "2": 0.29444280228733904,
+        "3": 0.36339247891597176,
+        "4": 0.306445479786818
+      },
+      "params": {
+        "stuff_thr": 0.3,
+        "class_score_thr": {
+          "2": 0.45,
+          "3": 0.45,
+          "4": 0.36
+        },
+        "class_min_area": {
+          "1": 32,
+          "2": 256,
+          "3": 256,
+          "4": 256
+        },
+        "score_thr": 0.42,
+        "min_area": 256,
+        "use_adaptive_restore": true,
+        "use_quadrant_mosaic": false
+      }
+    },
+    "Ablation_C_quadrant": {
+      "pq_testproxy": 0.3999823578440671,
+      "per_bucket": {
+        "B0_clean": 0.44786757376259734,
+        "B1_noise": 0.33858922572699174,
+        "B2_blur": 0.4109141437253365,
+        "B3_dark_color": 0.4368776453630256,
+        "B4_mosaic_cutmix": 0.47243116150510905,
+        "B5_stacked": 0.26460206241655443
+      },
+      "per_class": {
+        "1": 0.6162417501548582,
+        "2": 0.2946609296059225,
+        "3": 0.3742237129924835,
+        "4": 0.31480303862300424
+      },
+      "params": {
+        "stuff_thr": 0.3,
+        "class_score_thr": {
+          "2": 0.45,
+          "3": 0.45,
+          "4": 0.36
+        },
+        "class_min_area": {
+          "1": 32,
+          "2": 256,
+          "3": 256,
+          "4": 256
+        },
+        "score_thr": 0.42,
+        "min_area": 256,
+        "use_adaptive_restore": false,
+        "use_quadrant_mosaic": true
+      }
+    },
+    "Ablation_D_both": {
+      "pq_testproxy": 0.4019852437628906,
+      "per_bucket": {
+        "B0_clean": 0.45153577265647593,
+        "B1_noise": 0.3478186615699925,
+        "B2_blur": 0.40913381936466886,
+        "B3_dark_color": 0.44616450093759263,
+        "B4_mosaic_cutmix": 0.46872448237093733,
+        "B5_stacked": 0.2622766985976347
+      },
+      "per_class": {
+        "1": 0.6230271121252087,
+        "2": 0.30479772364469787,
+        "3": 0.3704384659034344,
+        "4": 0.30967767337822133
+      },
+      "params": {
+        "stuff_thr": 0.3,
+        "class_score_thr": {
+          "2": 0.45,
+          "3": 0.45,
+          "4": 0.45
+        },
+        "class_min_area": {
+          "1": 32,
+          "2": 256,
+          "3": 256,
+          "4": 128
+        },
+        "score_thr": 0.45,
+        "min_area": 213,
+        "use_adaptive_restore": true,
+        "use_quadrant_mosaic": true
+      }
+    }
+  },
+  "best": "Ablation_D_both"
+}
