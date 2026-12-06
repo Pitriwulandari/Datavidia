@@ -252,7 +252,44 @@ def t4_infer_colornorm_multi_pseudo():
     ge_after = float(cn[:, :, 1].mean() - 0.5 * (cn[:, :, 0].mean() + cn[:, :, 2].mean()))
     assert ge_after < ge_before * 0.4, (ge_before, ge_after)
 
-    # Multi-dir + _find_fold_ckpt_v2 + pseudo export
+    # Blue-cast trigger check
+    bl = np.zeros((128, 128, 3), dtype=np.uint8)
+    bl[:, :, 0] = rng.randint(10, 35, (128, 128), dtype=np.uint8)
+    bl[:, :, 1] = rng.randint(15, 45, (128, 128), dtype=np.uint8)
+    bl[:, :, 2] = rng.randint(130, 230, (128, 128), dtype=np.uint8)
+    assert any(v[0] == "colornorm" for v in iv2.build_adaptive_variants(
+        bl, [("d4", (0, 0))], adaptive=True)), "blue-cast missing colornorm"
+
+    # overlap_thr filter + parity check (paint_work_v2 / paint_from_fused_v2 / sweep)
+    from common.rle import encode_rle
+    ma = np.zeros((64, 64), bool); ma[10:40, 10:40] = True
+    mb = np.zeros((64, 64), bool); mb[12:42, 12:42] = True
+    fused_ov = {
+        "work_hw": (64, 64), "orig_hw": (64, 64), "stuff_u8": None,
+        "things": [
+            {"cat": 2, "score": 0.90, "rle": encode_rle(ma)},
+            {"cat": 2, "score": 0.60, "rle": encode_rle(mb)},
+        ],
+    }
+    p0, _ = iv2.paint_work_v2(fused_ov, score_thr=0.30, min_area=16, overlap_thr=0.0)
+    p65, c65 = iv2.paint_work_v2(fused_ov, score_thr=0.30, min_area=16, overlap_thr=0.65)
+    assert int(p0.max()) == 2 and int(p65.max()) == 1, (p0.max(), p65.max())
+    _, m0 = iv2.paint_from_fused_v2(fused_ov, score_thr=0.30, min_area=16, overlap_thr=0.0)
+    _, m65 = iv2.paint_from_fused_v2(fused_ov, score_thr=0.30, min_area=16, overlap_thr=0.65)
+    assert len(m0) == 2 and len(m65) == 1, (len(m0), len(m65))
+    gt_ov = np.zeros((64, 64), np.int32); gt_ov[10:40, 10:40] = 1
+    gc_ov = np.array([0, 2], np.int32)
+    sw_it = {"iid": "ov0", "bucket": "B0_clean", "fused": fused_ov,
+             "gt_pan": gt_ov, "gt_cats": gc_ov, "weight": 1.0}
+    sw_p, _, _ = iv2.oof_sweep_fast([sw_it])
+    assert "overlap_thr" in sw_p, sw_p
+    r_fast = iv2._eval_params_on_sweep(
+        [iv2._prep_sweep_item(sw_it)], 0.30, {2: 0.30, 3: 0.30, 4: 0.30},
+        {1: 16, 2: 16, 3: 16, 4: 16}, overlap_thr=0.65)
+    pq_ref, _ = iv2.fast_pq_work(gt_ov, gc_ov, p65, c65)
+    assert abs(r_fast["pq"] - pq_ref) < 1e-12, (r_fast["pq"], pq_ref)
+
+    # Multi-dir + _find_fold_ckpt_v2 + pseudo export + save_fused_pkl
     tmp = Path(tempfile.mkdtemp(prefix="t4v2_multip_"))
     try:
         d_ade = tmp / "ade"; d_coco = tmp / "coco"
@@ -274,14 +311,16 @@ def t4_infer_colornorm_multi_pseudo():
         pd.DataFrame({"image_id": img_ids, "segments": ["[]", "[]"]}).to_csv(
             data_d / "sample_submission.csv", index=False)
 
-        import types
+        import pickle, types
         out_d = tmp / "out"
         p_d = tmp / "pseudo"
+        fused_pkl = out_d / "test_fused_test.pkl"
         args = types.SimpleNamespace(
             folds=[0], ckpt_dir=str(d_ade), ckpt_dirs=[str(d_ade), str(d_coco)],
             data_dir=str(data_d), out_dir=str(out_d),
             postproc=str(out_d / "missing.json"),
             out_csv=str(out_d / "sub_multi.csv"),
+            save_fused_pkl=str(fused_pkl),
             export_pseudo_dir=str(p_d),
             pseudo_thing_thr=0.01, pseudo_stuff_thr=0.01, pseudo_min_segs=1,
             img_size=224, max_side=256, work_max_side=160,
@@ -291,12 +330,17 @@ def t4_infer_colornorm_multi_pseudo():
             _worker=-1, _nshards=1, split_seed=42)
         stats = iv2.run_test_v2(args)
         assert (out_d / "sub_multi.csv").exists()
+        assert fused_pkl.exists()
+        with open(fused_pkl, "rb") as fh:
+            fmap = pickle.load(fh)
+        assert set(fmap.keys()) == {"test_a", "test_b"}, fmap.keys()
+        assert not list(out_d.glob("test_fused_w*.pkl"))
         assert (p_d / "pseudo_manifest.json").exists()
         for npz in p_d.glob("*.npz"):
             ld = load_cached(npz.stem, p_d)
             assert ld["pan"].shape[:2] == ld["img"].shape[:2]
-        print(f"    T4 detail: colornorm green_ex {ge_before:.1f}->{ge_after:.1f}, "
-              f"multi-arch sub+pseudo OK ({stats.get('n_rows', len(img_ids))} rows)")
+        print(f"    T4 detail: colornorm green+blue OK, overlap_thr parity OK, "
+              f"multi-arch sub+fused_pkl+pseudo OK ({stats.get('n_rows', len(img_ids))} rows)")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

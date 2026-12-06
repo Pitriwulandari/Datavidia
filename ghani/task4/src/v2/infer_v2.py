@@ -130,13 +130,15 @@ def build_adaptive_variants(img_c, base_variants, adaptive=False):
     hp = float(np.std(gray - cv2.GaussianBlur(gray, (3, 3), 0)))
     r, g, b = (float(small[:, :, c].mean()) for c in (0, 1, 2))
     green_ex = g - 0.5 * (r + b)
+    blue_ex = b - 0.5 * (r + g)
     rg = r / (g + 1e-6)
     out = list(base)
     if hp > 9.0:
         out.append(("denoise", (0, 0)))
     if bri < 75.0 or con < 40.0:
         out.append(("clahe", (0, 0)))
-    if sat > 115.0 or green_ex > 15.0 or rg < 0.72 or rg > 1.32:
+    if sat > 115.0 or green_ex > 15.0 or blue_ex > 15.0 \
+            or rg < 0.72 or rg > 1.32:
         out.append(("colornorm", (0, 0)))
     return out
 
@@ -358,7 +360,17 @@ def _cov_map(cands, Hw, Ww, view_specs=None):
     return m, covs
 
 
-def fuse_candidates_v2(cands, orig_hw=None, iou_thr=0.5, view_specs=None):
+def _small_mask_v2(mask, max_dim=256):
+    h, w = mask.shape
+    if max(h, w) <= max_dim:
+        return mask.astype(bool)
+    sc = max_dim / max(h, w)
+    nh, nw = max(1, int(round(h * sc))), max(1, int(round(w * sc)))
+    return cv2.resize(mask.astype(np.uint8), (nw, nh),
+                      interpolation=cv2.INTER_NEAREST).astype(bool)
+
+
+def fuse_candidates_v2(cands, orig_hw=None, iou_thr=0.40, view_specs=None):
     """Coverage-aware fusion -> fused_obj {work_hw,orig_hw,stuff_u8,things}.
 
     Thing cluster score denominator = #views whose coverage contains the
@@ -395,7 +407,7 @@ def fuse_candidates_v2(cands, orig_hw=None, iou_thr=0.5, view_specs=None):
         elif cat in (2, 3, 4):
             things.append({"cat": cat, "mask": m, "score": sc,
                            "model": c.get("model"), "view": c.get("view"),
-                           "small": _small_mask(m)})
+                           "small": _small_mask_v2(m)})
 
     stuff_u8 = None
     if has_stuff:
@@ -461,7 +473,7 @@ def fuse_candidates_v2(cands, orig_hw=None, iou_thr=0.5, view_specs=None):
 
 def paint_work_v2(fused_obj, score_thr=0.30, min_area=8, max_segs=200,
                   stuff_thr=None, class_score_thr=None,
-                  class_min_area=None, scale=1.0):
+                  class_min_area=None, scale=1.0, overlap_thr=0.0):
     """Paint fused obj at WORK res -> (pan_w int32, cats_by_id int32).
 
     cats_by_id[i] = competition cat of segment id i (index 0 unused).
@@ -474,6 +486,7 @@ def paint_work_v2(fused_obj, score_thr=0.30, min_area=8, max_segs=200,
     H0, W0 = int(ohw[0]), int(ohw[1])
     st_thr, s_thr, a_thr = _resolve_thresholds_v2(
         score_thr, min_area, stuff_thr, class_score_thr, class_min_area)
+    ov_thr = float(overlap_thr)
     if scale != 1.0:
         Sh, Sw = max(1, int(round(Hw * scale))), max(1, int(round(Ww * scale)))
     else:
@@ -502,10 +515,16 @@ def paint_work_v2(fused_obj, score_thr=0.30, min_area=8, max_segs=200,
         if scale != 1.0:
             fm = cv2.resize(fm.astype(np.uint8), (Sw, Sh),
                             interpolation=cv2.INTER_NEAREST).astype(bool)
-        keep = fm & (pan == 0)
-        if not keep.any():
+        orig_a = int(fm.sum())
+        if orig_a == 0:
             continue
-        est = int(keep.sum()) * area_scale
+        keep = fm & (pan == 0)
+        ka = int(keep.sum())
+        if ka == 0:
+            continue
+        if ov_thr > 0.0 and (ka / float(orig_a)) < ov_thr:
+            continue
+        est = ka * area_scale
         if est < 0.8 * a_thr.get(cat, min_area):
             continue
         pan[keep] = next_id
@@ -529,6 +548,66 @@ def paint_work_v2(fused_obj, score_thr=0.30, min_area=8, max_segs=200,
     for sid, (cat, _) in id_meta.items():
         cats[sid] = cat
     return pan.astype(np.int32), cats
+
+
+def paint_from_fused_v2(fused_obj, score_thr=0.30, min_area=8, max_segs=200,
+                        stuff_thr=None, class_score_thr=None,
+                        class_min_area=None, overlap_thr=0.0):
+    """Paint fused Things (overlap-filtered) + Stuff at work res -> native."""
+    Hw, Ww = fused_obj["work_hw"]
+    H0, W0 = fused_obj["orig_hw"]
+    if Hw == 0 or Ww == 0:
+        return np.zeros((0, 0), dtype=np.int32), {}
+
+    st_thr, s_thr, a_thr = _resolve_thresholds_v2(
+        score_thr, min_area, stuff_thr, class_score_thr, class_min_area)
+    ov_thr = float(overlap_thr)
+    area_scale = (H0 * W0) / float(max(1, Hw * Ww))
+    pan_w = np.zeros((Hw, Ww), dtype=np.int32)
+    id_meta = {}
+    next_id = 1
+    has_stuff_u8 = fused_obj.get("stuff_u8") is not None
+    max_things = max(0, max_segs - 1) if has_stuff_u8 else max_segs
+
+    things = sorted(fused_obj.get("things", []), key=lambda s: -s["score"])
+    n_things = 0
+    for t in things:
+        if n_things >= max_things:
+            break
+        cat = int(t["cat"])
+        sc = float(t["score"])
+        if sc < s_thr.get(cat, score_thr):
+            continue
+        fmask = decode_rle({"size": [Hw, Ww], "counts": t["rle"]})
+        orig_a = int(fmask.sum())
+        if orig_a == 0:
+            continue
+        keep = fmask & (pan_w == 0)
+        ka = int(keep.sum())
+        if ka == 0:
+            continue
+        if ov_thr > 0.0 and (ka / float(orig_a)) < ov_thr:
+            continue
+        if ka * area_scale < 0.8 * a_thr.get(cat, min_area):
+            continue
+        pan_w[keep] = next_id
+        id_meta[next_id] = (cat, sc)
+        next_id += 1
+        n_things += 1
+
+    if has_stuff_u8 and len(id_meta) < max_segs:
+        stuff_prob = fused_obj["stuff_u8"].astype(np.float32) / 255.0
+        stuff_keep = (stuff_prob >= st_thr - 1e-6) & (pan_w == 0)
+        if stuff_keep.any() and int(stuff_keep.sum()) * area_scale >= \
+                0.8 * a_thr.get(1, min_area):
+            pan_w[stuff_keep] = next_id
+            id_meta[next_id] = (1, float(stuff_prob[stuff_keep].mean()))
+
+    if (Hw, Ww) != (H0, W0):
+        pan_nat = cv2.resize(pan_w, (W0, H0), interpolation=cv2.INTER_NEAREST)
+    else:
+        pan_nat = pan_w
+    return pan_nat.astype(np.int32), id_meta
 
 
 def _resolve_thresholds_v2(score_thr=0.30, min_area=8, stuff_thr=None,
@@ -774,7 +853,7 @@ def _paint_prepped_fast(it, stuff_thr, s_thr, a_thr):
     return pan, cats_arr
 
 
-def _paint_segs_fast(it, stuff_thr, s_thr, a_thr):
+def _paint_segs_fast(it, stuff_thr, s_thr, a_thr, overlap_thr=0.0):
     """Position-based paint -> list of (cat, kept_flat_pos). No pan map."""
     Sh, Sw = it["hw"]
     N = Sh * Sw
@@ -785,6 +864,7 @@ def _paint_segs_fast(it, stuff_thr, s_thr, a_thr):
         occ.fill(False)
     segs = []
     area_scale = it["area_scale"]
+    ov_thr = float(overlap_thr)
     has_stuff = it["stuff_prob"] is not None
     max_things = 199 if has_stuff else 200
     n_things = 0
@@ -799,6 +879,8 @@ def _paint_segs_fast(it, stuff_thr, s_thr, a_thr):
             continue
         keep = pos[~occ[pos]]
         if keep.size == 0:
+            continue
+        if ov_thr > 0.0 and (keep.size / float(pos.size)) < ov_thr:
             continue
         if int(keep.size) * area_scale < 0.8 * a_thr.get(cat, 8):
             continue
@@ -1054,11 +1136,12 @@ def _acc_class_cols(agg, c, gp_, ag_c, p_list, w):
     agg[c][3] += w * (gp_ - int(ug.sum()))
 
 
-def _eval_one_prepped_raw(res, it, elig, stuff_thr, a_map):
+def _eval_one_prepped_raw(res, it, elig, stuff_thr, a_map, overlap_thr=0.0):
     """Unweighted per-image accumulation over pre-filtered thing indices."""
     occ = it["occ_buf"]
     occ.fill(False)
     area_scale = it["area_scale"]
+    ov_thr = float(overlap_thr)
     has_stuff = it["stuff_prob"] is not None
     max_things = 199 if has_stuff else 200
     gt_flat = it["gt_flat"]
@@ -1084,7 +1167,9 @@ def _eval_one_prepped_raw(res, it, elig, stuff_thr, a_map):
             col = t["gt_col"]
         else:
             keep = pos[~occ[pos]]
-            if keep.size == 0 or keep.size * area_scale < 0.8 * a_map[cat]:
+            if keep.size == 0 or (
+                    ov_thr > 0.0 and (keep.size / float(pos.size)) < ov_thr
+            ) or keep.size * area_scale < 0.8 * a_map[cat]:
                 continue
             _, g_ids_c, _ = gt_info[cat]
             col = None
@@ -1132,12 +1217,14 @@ def _eval_one_prepped_raw(res, it, elig, stuff_thr, a_map):
         _acc_class_cols(res, c, int(g_ids.size), ag_c, by_cat[c], 1.0)
 
 
-def _eval_one_prepped_fast(agg, it, stuff_thr, s_thr, a_thr, w):
+def _eval_one_prepped_fast(agg, it, stuff_thr, s_thr, a_thr, w,
+                           overlap_thr=0.0):
     """Bit-exact fast paint + PQ accumulation with per-image memoization."""
     s_map = {2: s_thr.get(2, 0.30), 3: s_thr.get(3, 0.30),
              4: s_thr.get(4, 0.30)}
     a_map = {1: a_thr.get(1, 8), 2: a_thr.get(2, 8),
              3: a_thr.get(3, 8), 4: a_thr.get(4, 8)}
+    ov_thr = float(overlap_thr)
     elig = []
     occ_a = []
     for idx, t in enumerate(it["things"]):
@@ -1151,13 +1238,15 @@ def _eval_one_prepped_fast(agg, it, stuff_thr, s_thr, a_thr, w):
             occ_a.append((idx, a_map[cat]))
     st_key = (round(float(stuff_thr), 6), a_map[1]) \
         if it["stuff_prob"] is not None else None
-    full_key = (tuple(elig), tuple(occ_a), st_key)
+    ov_key = round(ov_thr, 4) if occ_a else 0.0
+    full_key = (tuple(elig), tuple(occ_a), st_key, ov_key)
 
     ec = it["eval_cache"]
     res = ec.get(full_key)
     if res is None:
         res = {c: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for c in (1, 2, 3, 4)}
-        _eval_one_prepped_raw(res, it, elig, stuff_thr, a_map)
+        _eval_one_prepped_raw(res, it, elig, stuff_thr, a_map,
+                              overlap_thr=ov_thr)
         ec[full_key] = res
 
     for c in (1, 2, 3, 4):
@@ -1171,11 +1260,12 @@ def _eval_one_prepped_fast(agg, it, stuff_thr, s_thr, a_thr, w):
         dst[5] += w * src[5]
 
 
-def _eval_params_on_sweep(prepped, stuff_thr, s_thr, a_thr):
+def _eval_params_on_sweep(prepped, stuff_thr, s_thr, a_thr, overlap_thr=0.0):
     """Weighted PQ_testproxy over prepped items for one param set."""
     agg = {c: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for c in (1, 2, 3, 4)}
     for it in prepped:
-        _eval_one_prepped_fast(agg, it, stuff_thr, s_thr, a_thr, it["weight"])
+        _eval_one_prepped_fast(agg, it, stuff_thr, s_thr, a_thr, it["weight"],
+                               overlap_thr=overlap_thr)
     return _finalize_acc(agg)
 
 
@@ -1249,9 +1339,10 @@ def _finalize_acc(agg):
             "per_class": per_class}
 
 
-STUFF_GRID = [0.10, 0.15, 0.22, 0.30, 0.38, 0.45]
-SCORE_GRID = [0.08, 0.14, 0.20, 0.28, 0.36, 0.45, 0.55]
+STUFF_GRID = [0.15, 0.22, 0.30, 0.36, 0.42, 0.48]
+SCORE_GRID = [0.14, 0.20, 0.26, 0.32, 0.38, 0.44, 0.50]
 AREA_GRID = [16, 32, 64, 128, 256]
+OVERLAP_GRID = [0.0, 0.50, 0.65, 0.75]
 
 
 def oof_sweep_fast(items, progress_cb=None):
@@ -1264,13 +1355,15 @@ def oof_sweep_fast(items, progress_cb=None):
     if not prepped:
         return {}, {}, {"pq": 0.0, "per_class": {}}
 
-    def evaluate(st, s_thr, a_thr):
-        return _eval_params_on_sweep(prepped, st, s_thr, a_thr)
+    def evaluate(st, s_thr, a_thr, ov_thr):
+        return _eval_params_on_sweep(prepped, st, s_thr, a_thr,
+                                     overlap_thr=ov_thr)
 
     st_thr = 0.30
-    s_thr = {2: 0.28, 3: 0.28, 4: 0.28}
+    s_thr = {2: 0.32, 3: 0.32, 4: 0.32}
     a_thr = {1: 32, 2: 32, 3: 32, 4: 32}
-    best = evaluate(st_thr, s_thr, a_thr)
+    ov_thr = 0.0
+    best = evaluate(st_thr, s_thr, a_thr, ov_thr)
     best_pq = best["pq"]
 
     n_evals = 0
@@ -1279,7 +1372,7 @@ def oof_sweep_fast(items, progress_cb=None):
         for cand in STUFF_GRID:
             if abs(cand - st_thr) < 1e-9:
                 continue
-            r = evaluate(cand, s_thr, a_thr); n_evals += 1
+            r = evaluate(cand, s_thr, a_thr, ov_thr); n_evals += 1
             if r["pq"] > best_pq + 1e-12:
                 best_pq, best, st_thr, improved = r["pq"], r, cand, True
         for c in (2, 3, 4):
@@ -1288,7 +1381,7 @@ def oof_sweep_fast(items, progress_cb=None):
                 if abs(cand - cur_s) < 1e-9:
                     continue
                 tmp = dict(s_thr); tmp[c] = cand
-                r = evaluate(st_thr, tmp, a_thr); n_evals += 1
+                r = evaluate(st_thr, tmp, a_thr, ov_thr); n_evals += 1
                 if r["pq"] > best_pq + 1e-12:
                     best_pq, best, s_thr, improved = r["pq"], r, tmp, True
             cur_a = a_thr[c]
@@ -1296,9 +1389,15 @@ def oof_sweep_fast(items, progress_cb=None):
                 if cand == cur_a:
                     continue
                 tmp = dict(a_thr); tmp[c] = cand
-                r = evaluate(st_thr, s_thr, tmp); n_evals += 1
+                r = evaluate(st_thr, s_thr, tmp, ov_thr); n_evals += 1
                 if r["pq"] > best_pq + 1e-12:
                     best_pq, best, a_thr, improved = r["pq"], r, tmp, True
+        for cand in OVERLAP_GRID:
+            if abs(cand - ov_thr) < 1e-9:
+                continue
+            r = evaluate(st_thr, s_thr, a_thr, cand); n_evals += 1
+            if r["pq"] > best_pq + 1e-12:
+                best_pq, best, ov_thr, improved = r["pq"], r, cand, True
         if not improved:
             break
         if progress_cb:
@@ -1306,6 +1405,7 @@ def oof_sweep_fast(items, progress_cb=None):
 
     params = {
         "stuff_thr": float(st_thr),
+        "overlap_thr": float(ov_thr),
         "class_score_thr": {str(c): float(s_thr[c]) for c in (2, 3, 4)},
         "class_min_area": {str(c): int(a_thr[c]) for c in (1, 2, 3, 4)},
         "score_thr": float(np.mean([s_thr[2], s_thr[3], s_thr[4]])),
@@ -1319,7 +1419,8 @@ def oof_sweep_fast(items, progress_cb=None):
         idxs = [i for i, it in enumerate(items) if it.get("bucket") == b]
         agg = {c: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for c in (1, 2, 3, 4)}
         for i in idxs:
-            _eval_one_prepped_fast(agg, prepped[i], st_thr, s_thr, a_thr, 1.0)
+            _eval_one_prepped_fast(agg, prepped[i], st_thr, s_thr, a_thr, 1.0,
+                                   overlap_thr=ov_thr)
         by_bucket[b] = _finalize_acc(agg)
     return params, by_bucket, best
 
@@ -1334,7 +1435,7 @@ def _postproc_params(post):
              post.get("class_min_area", {}).items()})
 
 
-def _eval_items_with_params(items, st_thr, s_thr, a_thr):
+def _eval_items_with_params(items, st_thr, s_thr, a_thr, overlap_thr=0.0):
     """Unweighted-per-bucket + weighted PQ_testproxy for fixed params."""
     prepped = [_prep_sweep_item(it) for it in items]
     agg_all = {c: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for c in (1, 2, 3, 4)}
@@ -1342,9 +1443,11 @@ def _eval_items_with_params(items, st_thr, s_thr, a_thr):
     by_b_agg = {b: {c: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for c in (1, 2, 3, 4)}
                 for b in buckets}
     for raw_it, it in zip(items, prepped):
-        _eval_one_prepped_fast(agg_all, it, st_thr, s_thr, a_thr, it["weight"])
+        _eval_one_prepped_fast(agg_all, it, st_thr, s_thr, a_thr, it["weight"],
+                               overlap_thr=overlap_thr)
         b = raw_it.get("bucket", "?")
-        _eval_one_prepped_fast(by_b_agg[b], it, st_thr, s_thr, a_thr, 1.0)
+        _eval_one_prepped_fast(by_b_agg[b], it, st_thr, s_thr, a_thr, 1.0,
+                               overlap_thr=overlap_thr)
     by_bucket = {b: _finalize_acc(agg) for b, agg in by_b_agg.items()}
     return _finalize_acc(agg_all), by_bucket
 
@@ -1614,13 +1717,15 @@ def _run_diag_eval(args):
     if pp.exists():
         post = json.loads(pp.read_text())
     st0, s0, a0 = _postproc_params(post)
+    ov0 = float(post.get("overlap_thr", 0.0))
     if not s0:
         sv = post.get("score_thr", 0.35)
         s0 = {2: sv, 3: sv, 4: sv}
     if not a0:
         am = int(post.get("min_area", 16))
         a0 = {1: am, 2: am, 3: am, 4: am}
-    base_res, base_by_bucket = _eval_items_with_params(items, st0, s0, a0)
+    base_res, base_by_bucket = _eval_items_with_params(
+        items, st0, s0, a0, overlap_thr=ov0)
 
     # ---- Ablation A: retuned thresholds via oof_sweep_fast ------------
     params_a, by_bucket_a, proxy_a = oof_sweep_fast(
@@ -1630,6 +1735,7 @@ def _run_diag_eval(args):
         "Baseline_v1": {
             "proxy": base_res, "by_bucket": base_by_bucket,
             "params": {"stuff_thr": st0,
+                       "overlap_thr": ov0,
                        "class_score_thr": {str(k): v for k, v in s0.items()},
                        "class_min_area": {str(k): v for k, v in a0.items()},
                        "use_adaptive_restore": False,
@@ -1818,6 +1924,7 @@ def run_oof_v2(args):
     if pp.exists():
         post = json.loads(pp.read_text())
     st, s_map, a_map = _postproc_params(post)
+    ov_thr = float(post.get("overlap_thr", 0.0))
     if not s_map:
         sv = post.get("score_thr", 0.35)
         s_map = {2: sv, 3: sv, 4: sv}
@@ -1825,9 +1932,10 @@ def run_oof_v2(args):
         av = int(post.get("min_area", 16))
         a_map = {1: av, 2: av, 3: av, 4: av}
     for iid, (fused, gt, shape, f) in fused_by_iid.items():
-        pan_nat, id_meta = paint_from_fused(
+        pan_nat, id_meta = paint_from_fused_v2(
             fused, score_thr=0.35, min_area=8, max_segs=200,
-            stuff_thr=st, class_score_thr=s_map, class_min_area=a_map)
+            stuff_thr=st, class_score_thr=s_map, class_min_area=a_map,
+            overlap_thr=ov_thr)
         pred = labelmap_to_rle_cell(pan_nat, id_meta,
                                     class_min_area=a_map, min_area=1)
         acc.add_image(gt, pred, shape)
@@ -2140,6 +2248,7 @@ def _worker_test(args):
     min_area = args.min_area if args.min_area is not None \
         else post.get("min_area", 16)
     stuff_thr = post.get("stuff_thr", score_thr)
+    ov_thr = float(post.get("overlap_thr", 0.0))
     class_score_thr = post.get("class_score_thr")
     class_min_area = post.get("class_min_area")
     mask_thr = post.get("mask_thr", args.mask_thr)
@@ -2174,6 +2283,8 @@ def _worker_test(args):
     if pseudo_dir:
         Path(pseudo_dir).mkdir(parents=True, exist_ok=True)
     n_pseudo = 0
+    save_fused = getattr(args, "save_fused_pkl", None)
+    fused_map = {} if save_fused else None
 
     rows = []
     for ii, p in enumerate(imgs):
@@ -2214,16 +2325,18 @@ def _worker_test(args):
                     view_offset=qvo, model_id=mid))
         fused = fuse_candidates_v2(all_cands, orig_hw=(H0, W0),
                                    view_specs=view_specs)
+        if fused_map is not None:
+            fused_map[iid] = fused
         if pseudo_dir and _export_pseudo_npz(
                 pseudo_dir, iid, img_c, (H0, W0), fused,
                 thing_thr=getattr(args, "pseudo_thing_thr", 0.55),
                 stuff_thr=getattr(args, "pseudo_stuff_thr", 0.50),
                 min_segs=getattr(args, "pseudo_min_segs", 2)):
             n_pseudo += 1
-        pan_nat, id_meta = paint_from_fused(
+        pan_nat, id_meta = paint_from_fused_v2(
             fused, score_thr=score_thr, min_area=min_area, max_segs=200,
             stuff_thr=stuff_thr, class_score_thr=class_score_thr,
-            class_min_area=class_min_area)
+            class_min_area=class_min_area, overlap_thr=ov_thr)
         cell = labelmap_to_rle_cell(pan_nat, id_meta,
                                     class_min_area=class_min_area,
                                     min_area=min_area)
@@ -2235,6 +2348,14 @@ def _worker_test(args):
     suffix = f"_w{args._worker}" if args._nshards > 1 else ""
     with open(out / f"test_rows{suffix}.json", "w") as fh:
         json.dump(rows, fh)
+    if fused_map is not None:
+        if args._nshards > 1:
+            fp_shard = out / f"test_fused_w{args._worker}.pkl"
+        else:
+            fp_shard = Path(save_fused)
+            fp_shard.parent.mkdir(parents=True, exist_ok=True)
+        with open(fp_shard, "wb") as fh:
+            pickle.dump(fused_map, fh, protocol=4)
     log(f"[w{args._worker}] wrote {len(rows)} rows"
         + (f" (pseudo={n_pseudo})" if pseudo_dir else ""))
 
@@ -2247,6 +2368,8 @@ def run_test_v2(args):
         return {}
     for p in out_dir.glob("test_rows*.json"):
         p.unlink()
+    for p in out_dir.glob("test_fused_w*.pkl"):
+        p.unlink()
     avail = torch.cuda.device_count() if torch.cuda.is_available() else 0
     n_use = min(args.n_gpus, avail) if (args.parallel_gpus and avail >= 2) else 1
     if n_use >= 2:
@@ -2255,7 +2378,7 @@ def run_test_v2(args):
                  "out-dir", "postproc", "out-csv", "img-size", "max-side",
                  "tta-mode", "topk", "score-thr", "min-area", "mask-thr",
                  "work-max-side", "limit", "split-seed", "adaptive-restore",
-                 "quadrant-mosaic", "export-pseudo-dir",
+                 "quadrant-mosaic", "export-pseudo-dir", "save-fused-pkl",
                  "pseudo-thing-thr", "pseudo-stuff-thr", "pseudo-min-segs")
         for k in range(n_use):
             env = dict(os.environ)
@@ -2302,6 +2425,21 @@ def run_test_v2(args):
     df2, stats = save_and_validate_submission(rows, sample, sizes, out_csv)
     log(f"TEST DONE -> {out_csv}")
 
+    save_fused = getattr(args, "save_fused_pkl", None)
+    if save_fused and n_use >= 2:
+        merged_fused = {}
+        for k in range(n_use):
+            sp = out_dir / f"test_fused_w{k}.pkl"
+            if sp.exists():
+                with open(sp, "rb") as fh:
+                    merged_fused.update(pickle.load(fh))
+                sp.unlink()
+        fp_out = Path(save_fused)
+        fp_out.parent.mkdir(parents=True, exist_ok=True)
+        with open(fp_out, "wb") as fh:
+            pickle.dump(merged_fused, fh, protocol=4)
+        log(f"SAVED FUSED ({len(merged_fused)} imgs) -> {fp_out}")
+
     pseudo_dir = getattr(args, "export_pseudo_dir", None)
     if pseudo_dir and Path(pseudo_dir).exists():
         accepted = []
@@ -2340,6 +2478,7 @@ def main():
                     default="ghani/task4/results/v1/postproc_v1.json")
     ap.add_argument("--out-postproc", default=None)
     ap.add_argument("--out-csv", default=None)
+    ap.add_argument("--save-fused-pkl", default=None)
     ap.add_argument("--export-pseudo-dir", default=None)
     ap.add_argument("--pseudo-thing-thr", type=float, default=0.55)
     ap.add_argument("--pseudo-stuff-thr", type=float, default=0.50)

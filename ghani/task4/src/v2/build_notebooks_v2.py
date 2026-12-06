@@ -412,9 +412,9 @@ def build_ensemble_pseudo_nb(sources):
     cells.append(_md("""# Task-4 Stage-2/3 Ensemble — 10-Model ADE+COCO + Pseudo-Label Export
 
 Attach: Task-4 competition dataset + `kaggle_train_v2_ade` output + `kaggle_train_v2_coco` output.
-1. Cross-architecture 6-bucket OOF (`10` models, fold-faithful) -> `postproc_v2_ens.json`
-2. 10-model ensemble test inference (`rot4 + denoise + clahe + colornorm + smart quadrant`)
-   -> `submission_v2_ens.csv`
+1. Cross-architecture 3-fold x 2-bucket OOF (`B0_clean` + `B5_stacked`, folds 0..2, ADE+COCO) -> `postproc_v2_ens.json`
+2. Full 10-model (`5 ADE + 5 COCO`) ensemble test inference (`rot4 + denoise + clahe + colornorm + smart quadrant`)
+   -> `submission_v2_ens.csv` + `/kaggle/working/results_v2_ens/test_fused_10m.pkl`
 3. Exports high-confidence test pseudo-labels -> `/kaggle/working/pseudo_v2_401` for Stage-3.
 
 100% offline. Pure vision. No VLM/LLM/external labeled data."""))
@@ -467,13 +467,14 @@ print('transformers', transformers.__version__, 'torch', torch.__version__,
     cells.append(_gate_cell(run_train_gate=True))
     cells.append(_cache_cell())
 
-    cells.append(_code("""# Cell 4 — cross-architecture 6-bucket 5-fold OOF (ADE + COCO)
+    cells.append(_code("""# Cell 4 — cross-architecture 3-fold x 2-bucket OOF (ADE + COCO, ~1.1h)
 import sys, os, time
 RES_DIR = '/kaggle/working/results_v2_ens'
 PP_ENS = os.path.join(RES_DIR, 'postproc_v2_ens.json')
 cmd = [sys.executable, '-u', 'ghani/task4/src/v2/infer_v2.py',
        '--mode', 'diag-v2', '--parallel-gpus', '--n-gpus', '2',
-       '--folds', '0', '1', '2', '3', '4', '--tta-mode', 'rot4',
+       '--folds', '0', '1', '2', '--buckets', 'B0_clean', 'B5_stacked',
+       '--tta-mode', 'rot4',
        '--ckpt-dirs', CKPT_DIR_ADE, CKPT_DIR_COCO,
        '--data-dir', DATA_DIR, '--cache-dir', CACHE_DIR,
        '--out-dir', RES_DIR, '--out-postproc', PP_ENS,
@@ -485,9 +486,10 @@ print('ens diag-v2 rc =', rc, 'elapsed', round(time.time() - t0, 1), 's')
 assert rc == 0 and os.path.exists(PP_ENS), 'ens diag-v2 FAILED'
 print('postproc_v2_ens.json:', open(PP_ENS).read())"""))
 
-    cells.append(_code("""# Cell 5 — 10-model ensemble test inference + Stage-3 pseudo export
+    cells.append(_code("""# Cell 5 — 10-model ensemble test inference + test_fused_10m.pkl + Stage-3 pseudo export
 import sys, os, shutil, zipfile, pathlib, time
 SUB_ENS = os.path.join(RES_DIR, 'submission_v2_ens.csv')
+FUSED_PKL = os.path.join(RES_DIR, 'test_fused_10m.pkl')
 PSEUDO_DIR = '/kaggle/working/pseudo_v2_401'
 cmd = [sys.executable, '-u', 'ghani/task4/src/v2/infer_v2.py',
        '--mode', 'test', '--parallel-gpus', '--n-gpus', '2',
@@ -495,6 +497,7 @@ cmd = [sys.executable, '-u', 'ghani/task4/src/v2/infer_v2.py',
        '--ckpt-dirs', CKPT_DIR_ADE, CKPT_DIR_COCO,
        '--data-dir', DATA_DIR, '--out-dir', RES_DIR,
        '--postproc', PP_ENS, '--out-csv', SUB_ENS,
+       '--save-fused-pkl', FUSED_PKL,
        '--export-pseudo-dir', PSEUDO_DIR,
        '--pseudo-thing-thr', '0.55', '--pseudo-stuff-thr', '0.50',
        '--pseudo-min-segs', '2', '--img-size', '896']
