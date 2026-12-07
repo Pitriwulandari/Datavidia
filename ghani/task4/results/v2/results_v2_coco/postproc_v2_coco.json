@@ -1,0 +1,38 @@
+{
+  "stuff_thr": 0.38,
+  "class_score_thr": {
+    "2": 0.45,
+    "3": 0.45,
+    "4": 0.45
+  },
+  "class_min_area": {
+    "1": 32,
+    "2": 256,
+    "3": 256,
+    "4": 128
+  },
+  "score_thr": 0.45,
+  "min_area": 213,
+  "use_adaptive_restore": true,
+  "use_quadrant_mosaic": true,
+  "mask_thr": 0.35,
+  "iou_thr": 0.5,
+  "tta": true,
+  "tta_mode": "rot4",
+  "work_max_side": 640,
+  "chosen_pq_proxy": 0.3479696376855429,
+  "per_bucket_pq": {
+    "B0_clean": 0.44005286253655085,
+    "B5_stacked": 0.2693760513670993
+  },
+  "per_class_pq": {
+    "1": 0.5474746324503964,
+    "2": 0.2537073761098105,
+    "3": 0.3016792602981145,
+    "4": 0.28901728188385034
+  },
+  "n_items": 604,
+  "ckpt_dirs": [
+    "/kaggle/working/models_v2_coco"
+  ]
+}
